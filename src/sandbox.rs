@@ -149,10 +149,14 @@ impl Sandbox {
         c.arg(ENTER)
             .arg("--")
             .arg(shell)
-            .env_clear() // never leak the API key into the sandbox
+            .env_clear() // then hand a filtered parent env back: toolchains need PATH and HOME
+            .envs(std::env::vars().filter(|(k, _)| !secret(k) && !k.starts_with("CONCH_")))
             .env("CONCH_WORK", &self.work)
             .env("CONCH_MEM", lim.mem_mb.to_string())
             .env("CONCH_CPU", (lim.timeout.as_secs() + 5).to_string())
+            // Both must be writable under the policy; leaving HOME at /root breaks cargo and npm.
+            .env("HOME", "/tmp")
+            .env("TMPDIR", "/tmp")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -185,7 +189,10 @@ pub fn enter() -> ! {
         if let Some(p) = cg.as_deref().and_then(|p| CString::new(p).ok()) {
             self_into_cgroup(&p); // first: anything spawned earlier would escape the quota
         }
-        set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 20); // the floor
+        // RLIMIT_AS counts reserved address space, and the JVM and the Go runtime reserve many
+        // times what they touch: a literal cap kills them at startup. A cgroup, when present,
+        // is the one that measures real memory; this fallback only stops runaway allocation.
+        set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 22);
         set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
         if libc::geteuid() != 0 {
             set_limit(libc::RLIMIT_NPROC as c_int, 4096); // fork-bomb floor when cgroup is absent
@@ -209,7 +216,7 @@ pub fn enter() -> ! {
             eprintln!("sandbox: cannot enter {work}");
             std::process::exit(125);
         }
-        let err = Command::new("/bin/sh").arg("-c").arg(&cmd).env_clear().exec();
+        let err = Command::new("/bin/sh").arg("-c").arg(&cmd).exec(); // env filtered in spawn
         eprintln!("sandbox: exec failed: {err}");
     }
     std::process::exit(127)
@@ -331,6 +338,12 @@ unsafe fn seccomp() -> io::Result<()> {
 }
 
 // ---- small helpers ---------------------------------------------------------------------------
+
+/// Anything that smells like a credential stays out: the sandbox must never see the API key.
+fn secret(k: &str) -> bool {
+    let k = k.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"].iter().any(|p| k.contains(p))
+}
 
 /// One line per distinct problem, never repeated: the model reads this stderr too.
 fn warn(msg: &str) {

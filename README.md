@@ -15,7 +15,7 @@ export DEEPSEEK_API_KEY=sk-...
 ./target/release/conch --task "count the lines of every .log under /work and write summary.txt"
 ```
 
-Each turn the model replies with bash - usually one ```bash block, but a reply may carry several, and they run in order as one plan that stops at the first failure, so a speculative patch-then-check cycle costs one turn. Every observation is capped at 6k characters and ends with a `[changed]` diffstat, so a silent no-op edit cannot pass for a fix. `--max-steps` is stated in the prompt as a hard budget: the model stops when it believes it is done, or when the budget runs out.
+Each turn the model replies with bash - usually one ```bash block, but a reply may carry several, and they run in order as one plan that stops at the first failure, so a speculative patch-then-check cycle costs one turn. Every observation is capped at 12k for a failure and 6k otherwise, and ends with `[changed]` - the patch itself, `git diff -U2`, so a silent no-op edit cannot pass for a fix and the model never has to re-read what it just wrote. Before turn one the runtime hands over the file list, a symbol map and the result of the project's own check; after any edit it re-runs that check if it was failing, and ends the run when it goes green. `--max-steps` is stated in the prompt as a hard budget: the model stops when it believes it is done, or when the budget runs out.
 
 ## Providers
 
@@ -123,6 +123,6 @@ DEEPSEEK_API_KEY=sk-... make eval                        # 16 tasks per agent, 6
 python3 evals/tools/report.py                            # render the comparison table
 ```
 
-Latest result (see `evals/REPORT.md`): conch costs **2.2x fewer tokens** than pi (1.62M vs 3.65M over 16 tasks) and pays ~1.2x the wall clock (447s vs 376s), while pi still needs 1.5x fewer steps (11.9 vs 17.8). One C++ task (16-cpp-stock-atomic) is the only repeat failure. Against the first version of this runtime - one command per turn, 3k observation, no stated budget - conch went from 30.9 steps / 798s / 4.31M tokens to 17.3 / 446s / 1.65M. The step gap that remains is tool granularity: with only bash, a read is a round trip.
+Latest result (three rounds, medians, see `evals/REPORT.md`): **163 steps to pi's 178, 290s to 349s, 1.03M tokens to 3.66M**, 47/48 tasks fixed against 48/48 - the one miss is conch's own 24-step budget, which pi does not have. The token margin is the honest headline: conch reads the repo once (tree, symbol map, the project's own check) and never re-reads it, while pi's read tool hands back whole files turn after turn. Against the first version of this runtime - one command per turn, 3k observation, no stated budget, no cold start - conch went from 30.9 steps / 798s / 4.31M tokens to 10.2 / 290s / 1.03M.
 
 Intermediate runs (`evals/runs/`) stay out of the repo; `evals/tasks/` and the fixture are committed, and the `evals` CI job uses `check_tasks.py` to prove "patch applies, buggy code goes red, clean code goes green".

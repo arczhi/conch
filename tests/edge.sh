@@ -67,8 +67,10 @@ timeout 20 "$BIN" --work "$WORK" --mem "$MEM" --timeout 1 --probe 'echo start; s
 has "killed on timeout" '(^|\n)timed_out=1' "$(cat /tmp/t.out)"
 sleep 1
 if pgrep -f 'sleep 47' >/dev/null; then bad "process group cleaned up" "sleep 47 still alive"; else ok "process group cleaned up"; fi
-oversize=$(((MEM + 128) * 1024 * 1024)) # the cap scales with --mem, so this holds at any setting
-r=$(run "x=\$(head -c $oversize /dev/zero | tr \"\\0\" a); echo ALLOC_OK"); hasnt "killed when over the memory cap" 'ALLOC_OK' "$(stdout_of "$r")"
+# --mem is a resident limit enforced by a cgroup; the rlimit fallback bounds address space at 4x
+# that, because a JVM or the Go runtime reserve far more than they touch.
+oversize=$((MEM * 4 + 128))
+r=$(run "python3 -c 'x=bytearray($oversize*1024*1024); print(\"ALLOC_OK\")'"); hasnt "killed when over the memory cap" 'ALLOC_OK' "$(stdout_of "$r")"
 if [ "$CG" = 1 ]; then
 	r=$(run 'i=0; while [ $i -lt 400 ]; do sleep 9 & i=$((i+1)); done; echo LEAK' 10); hasnt "fork bomb stopped by pids.max" 'LEAK' "$(stdout_of "$r")"
 else

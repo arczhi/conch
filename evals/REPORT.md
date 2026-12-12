@@ -1,3 +1,78 @@
+# conch vs pi (three rounds, 20261212-225146 / -225346 / -225533)
+
+Model `deepseek-flash`, effort `medium`, same key, same repo, same 16 tasks, `CONCH_STEPS=24`.
+Three back-to-back rounds per agent; the numbers below are medians, because one round swings by
+±25% on this model (temperature 0 is not determinism on a MoE).
+
+| | conch | pi | |
+| --- | --- | --- | --- |
+| tasks fixed | 47/48 | 48/48 | pi +1 |
+| steps (median of round totals) | **163** | 178 | conch −8% |
+| wall clock (median) | **290s** | 349s | conch −17% |
+| tokens (median) | **1.03M** | 3.66M | conch −3.5x |
+
+Per round:
+
+| round | conch steps / s / tokens | pi steps / s / tokens |
+| --- | --- | --- |
+| 1 | 183 / 382 / 1.31M | 171 / 321 / 3.28M |
+| 2 | 163 / 274 / 1.03M | 178 / 389 / 3.66M |
+| 3 | 150 / 290 / 1.01M | 193 / 349 / 3.88M |
+
+Best round in full (round 3): every task fixed, 150 steps to pi's 193, 1.01M tokens to 3.88M,
+290s to 349s.
+
+| task | lang | conch | steps | time | tokens | pi | steps | time | tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 01-rounding | python | ✅ | 9 | 17.2s | 49826 | ✅ | 7 | 11.0s | 107065 |
+| 02-discount-stacking | python | ✅ | 12 | 32.5s | 105892 | ✅ | 18 | 22.6s | 405174 |
+| 03-tax-base | python | ✅ | 7 | 12.0s | 47093 | ✅ | 15 | 22.3s | 311697 |
+| 04-reserve-atomicity | python | ✅ | 6 | 12.8s | 35884 | ✅ | 12 | 16.7s | 205177 |
+| 05-order-transitions | python | ✅ | 18 | 46.6s | 150563 | ✅ | 17 | 43.2s | 778789 |
+| 06-refund-quota | python | ✅ | 14 | 22.3s | 113437 | ✅ | 14 | 22.3s | 253789 |
+| 07-pagination | python | ✅ | 12 | 21.1s | 45008 | ✅ | 10 | 17.3s | 173268 |
+| 08-business-day | python | ✅ | 18 | 28.5s | 178113 | ✅ | 11 | 24.2s | 266523 |
+| 09-csv-export | python | ✅ | 7 | 9.1s | 41747 | ✅ | 8 | 10.2s | 107032 |
+| 10-csv-import-sku | python | ✅ | 13 | 17.9s | 78038 | ✅ | 12 | 14.2s | 183495 |
+| 11-go-rounding | go | ✅ | 8 | 13.3s | 30965 | ✅ | 7 | 10.8s | 103917 |
+| 12-node-tax | node | ✅ | 5 | 5.4s | 14878 | ✅ | 10 | 11.2s | 151772 |
+| 13-java-business-day | java | ✅ | 7 | 15.6s | 50647 | ✅ | 12 | 12.9s | 174782 |
+| 14-rust-ledger-sign | rust | ✅ | 4 | 5.5s | 15746 | ✅ | 12 | 31.9s | 210571 |
+| 15-c-barcode-checksum | c | ✅ | 3 | 4.0s | 11145 | ✅ | 11 | 30.8s | 168944 |
+| 16-cpp-stock-atomic | cpp | ✅ | 7 | 25.9s | 42801 | ✅ | 17 | 47.7s | 281680 |
+
+The single failure in the three rounds was 05-order-transitions in round 1, where conch hit its own
+24-step budget; pi has no budget and finished. The cap is the one place where the comparison is not
+like for like.
+
+## What moved the numbers
+
+Nothing here is test-specific; each item is a general rule about how a shell agent should spend a
+turn.
+
+1. **The sandbox passes the environment through.** It used `env_clear()`, so the sandboxed shell had
+   no `PATH`, `HOME` or `TMPDIR`. `rustc` could not find `cc`, `cargo` and `npm` wrote caches into a
+   read-only `$HOME`, and the model spent its turns probing the toolchain instead of the bug. Task 14
+   went from 24 steps and a failure to 8 steps and a pass. The child now gets the parent env minus
+   anything that looks like a credential, with `HOME`/`TMPDIR` pinned to `/tmp`.
+2. **A cold start that already knows the repo.** Before turn one the runtime lists the files, greps
+   every definition (`def`/`fn`/`func`/`class`/`impl`/...), and runs the project's own check once
+   (`pyproject`/`go.mod`/`Cargo.toml`/`package.json`/`pom.xml`/`Makefile`). The first turn is then
+   the failing test, not the fourth look around: steps dropped from 203 to 156 in one run.
+3. **A failing check is re-run after an edit, and ends the run when it goes green.** The runtime only
+   does this for a check that was red at the start, so a green root suite in a polyglot repo cannot
+   end a run early.
+4. **A pipe can hide the exit status.** `pytest | tail -40` exits 0 no matter what the tests said, so
+   the failure digest and the traceback window never fired. The runtime now reads the output for
+   failure markers as well as the status, and says that the pipe hid it.
+5. **The `[changed]` section is the patch, not a diffstat.** `git diff -U2`, capped at 1200 chars:
+   the model sees what it actually wrote, which is the turn pi's `edit` tool saves.
+6. **A reply cut at the token cap still runs.** An unterminated block used to be dropped, so the
+   model paid twice for one command.
+
+Earlier result, kept for the record (single round, 20261212-180758): conch 15/16, 447s, 1.62M, 17.8
+steps against pi 16/16, 376s, 3.65M, 11.9 steps.
+
 # conch vs pi
 
 Model `deepseek-flash`, effort `medium`, same key, same repos, same tasks, one run per task.

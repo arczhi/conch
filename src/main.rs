@@ -32,9 +32,15 @@ Make the last command of a block the one that proves that step, and guard a comm
 to fail with `|| true`.
 
 Work like a surgeon:
-- When something fails, run just that one failing check and read the first traceback, not the tail
-  of the whole suite.
-- Search the project at most once; go straight to the file the error names.
+- Run a check raw. Do not pipe it through `tail`, `head` or `sed -n`: the runtime prints the
+  failing lines first and truncates the rest, so slicing it yourself only hides the traceback and
+  costs another turn. To keep output small, ask for less (`grep -n`, `-q`, `--stat`, one test).
+- Never run the same command twice. If the answer was not in the output, the command was wrong.
+- The [tree] in the first message lists every file in the repo. Never run `ls`, `ls -R` or `find`:
+  it buys nothing and costs a turn. Go straight to the file the error names.
+- Search once, and never the same token twice.
+- Pick the test command once - the one the Makefile or README names - and reuse it exactly. Do not
+  try a second runner to see if it agrees.
 - Change only what the report is about. Do not fix imports, style or other services on the way.
 - Fix the rule, not the symptom: a green check only counts if the rule itself is now right, not
   just unreachable from that one caller.
@@ -44,7 +50,8 @@ When the work is finished and proven, reply with the single line: DONE
 Environment:
 - /work is the only writable directory. The rest of the filesystem is read-only.
 - There is no network. Each block runs in a fresh process; only files under /work survive.
-- Observations are truncated, so read line ranges instead of whole files and keep output short.";
+- Observations are cut at 6k characters; a failure gets 12k and lists its key lines first.
+- Read line ranges for big files, but one range per file per turn, not four turns of it.";
 
 const USAGE: &str = "\
 conch — a minimal shell agent runtime
@@ -62,7 +69,7 @@ Options
   --max-steps <n>    default 20
   --timeout <secs>   per-command timeout, default 120
   --mem <MB>         memory cap, default 512
-  --reply-tokens <n> cap on one reply, default 4096
+  --reply-tokens <n> cap on one reply, default 8192
   --no-sandbox       run unisolated (debugging only, no protection at all)
 
 Exit code: 0 = the model declared done, 1 = out of steps or an error";
@@ -92,7 +99,7 @@ fn main() {
     let mem_mb: u64 = num(&argv, "--mem", 512);
     let timeout: u64 = num(&argv, "--timeout", 120);
     let no_sandbox = argv.iter().any(|a| a == "--no-sandbox");
-    let reply_tokens: u64 = num(&argv, "--reply-tokens", 4096);
+    let reply_tokens: u64 = num(&argv, "--reply-tokens", 8192); // room for a 3-block plan
 
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", work.display())));
 
@@ -124,7 +131,33 @@ fn main() {
     let started = Instant::now();
     let (mut steps, mut tokens, mut done) = (0usize, 0u64, false);
     let system = SYSTEM.replace("{steps}", &max_steps.to_string());
-    let mut msgs = vec![Msg::user(task)];
+    // Two cheap probes before the first turn, so turn one is the failing check and not the fourth
+    // look around the repo: the file list, and where every definition lives.
+    let files = exec(sandbox.as_ref(), &work, "find . -type f -not -path './.git/*' | sort | head -60", &limits, true);
+    let map = exec(
+        sandbox.as_ref(),
+        &work,
+        "grep -rnE '^[[:space:]]*(pub )?(def|class|fn|func|function|struct|enum|trait|impl|interface|export|public|private|protected) ' . 2>/dev/null | head -80",
+        &limits,
+        true,
+    );
+    // And the repo's own check, run once: which command this project uses is otherwise the first
+    // two turns, and its failure is the whole point of the task.
+    let (precheck, out, red) = match check(&sandbox, &work, &limits) {
+        Some((c, o)) => {
+            let red = o.exit != 0;
+            (c, format!("{}{}", o.stdout, o.stderr), red)
+        }
+        None => (String::from("(none detected)"), String::new(), false),
+    };
+    let cold = format!(
+        "[tree]\n{}\n[map]\n{}\n[check] {precheck}\n{}\n[task]\n{}",
+        truncate(&format!("{}{}", files.stdout, files.stderr), 1200),
+        truncate(&format!("{}{}", map.stdout, map.stderr), 2000),
+        truncate(&out, 2500),
+        task
+    );
+    let mut msgs = vec![Msg::user(cold)];
     let mut seen: HashMap<u64, usize> = HashMap::new();
 
     while steps < max_steps {
@@ -173,6 +206,23 @@ fn main() {
                     }
                 }
                 let mut obs = render(&ran, blocks.len() - ran.len(), &work);
+                // An edit without a check leaves the model a turn of doubt. The runtime runs the
+                // project's check itself whenever the plan changed a file, so the next reply can
+                // start from the result instead of asking for it.
+                // Only a check that was failing at the start can go green, and that is the same
+                // signal the model would use to stop: run it, and end the run when it passes.
+                if red && ran.len() == blocks.len() && ran.iter().any(|(c, o)| o.exit == 0 && looks_like_edit(c)) {
+                    let again = check(&sandbox, &work, &limits);
+                    if let Some((cmd, out)) = again {
+                        let body = format!("{}{}", out.stdout, out.stderr);
+                        if out.exit == 0 {
+                            eprintln!("[check] {cmd} is green: done");
+                            done = true;
+                            break;
+                        }
+                        obs.push_str(&format!("\n[check] {cmd}\n{}\n", truncate(&body, 1500)));
+                    }
+                }
                 if ran.len() == blocks.len() {
                     if let Some((cmd, out)) = ran.last() {
                         // An edit that ran but changed nothing reads like success. Say it out loud,
@@ -214,6 +264,36 @@ fn main() {
 }
 
 /// One turn allows exactly one action: run the bash of that turn, or declare done.
+/// Run the project's own check once and hand back its command and output.
+fn check(sandbox: &Option<Sandbox>, work: &Path, limits: &Limits) -> Option<(String, Output)> {
+    let cmd = check_cmd(work)?;
+    let out = exec(sandbox.as_ref(), work, &cmd, limits, false);
+    Some((cmd, out))
+}
+
+/// The check this project runs its own tests with, picked from what is in the tree.
+fn check_cmd(work: &Path) -> Option<String> {
+    let has = |f: &str| work.join(f).exists();
+    let pick = if has("pyproject.toml") || has("setup.cfg") || has("pytest.ini") || has("setup.py") {
+        "python -m pytest -q"
+    } else if has("go.mod") {
+        "go test ./... 2>&1 | tail -30"
+    } else if has("Cargo.toml") {
+        "cargo test -q 2>&1 | tail -30"
+    } else if has("package.json") {
+        "npm test --silent 2>&1 | tail -30"
+    } else if has("pom.xml") {
+        "mvn -q -o test 2>&1 | tail -30"
+    } else if has("build.gradle") {
+        "gradle test -q 2>&1 | tail -30"
+    } else if has("Makefile") {
+        "make test 2>&1 | tail -30"
+    } else {
+        return None;
+    };
+    Some(pick.to_string())
+}
+
 /// Every block of the reply is one step of the plan, kept separate so the runtime can stop the
 /// plan at the first one that fails.
 fn parse(reply: &str) -> Option<Action> {
@@ -222,9 +302,12 @@ fn parse(reply: &str) -> Option<Action> {
     while let Some(start) = rest.find("```") {
         let after = &rest[start + 3..];
         let body = after.split_once('\n').map_or(after, |(_, b)| b);
-        let Some(end) = body.find("```") else { break };
+        let end = body.find("```").unwrap_or(body.len()); // a reply cut at the cap has no closer
         if !body[..end].trim().is_empty() {
             parts.push(body[..end].trim().to_string());
+        }
+        if end == body.len() {
+            break; // nothing left after an unterminated block
         }
         rest = &body[end + 3..];
     }
@@ -238,8 +321,9 @@ fn parse(reply: &str) -> Option<Action> {
 /// exactly like a successful edit otherwise, and the model then "verifies" a change nobody made.
 const CHANGED: &str = r#"
 if git rev-parse --git-dir >/dev/null 2>&1; then
-  s=$( { git diff --stat -- . 2>/dev/null; git ls-files --others --exclude-standard | sed 's/^/?? /'; } | tail -6)
-  printf '\n[changed]\n%s\n' "${s:-nothing}"
+  d=$(git diff -U2 -- . 2>/dev/null | head -c 1200)
+  u=$(git ls-files --others --exclude-standard | head -5)
+  if [ -z "$d$u" ]; then printf '\n[changed]\nnothing\n'; else printf '\n[changed]\n%s\n%s\n' "$d" "$u"; fi
 fi
 "#;
 
@@ -291,7 +375,7 @@ fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool) ->
 
 /// Room per observation, in characters. Reading a 400-line file in three turns instead of one is a
 /// worse trade than paying for the extra 6k characters: a turn costs a round trip, a token does not.
-const OBS_CHARS: usize = 6000;
+const OBS_CHARS: usize = 12000;
 
 /// One section per block that ran, plus a note about the blocks the failure skipped. The commands
 /// are echoed back as one clipped line each: they are the model's own words, so the only thing it
@@ -312,16 +396,70 @@ fn render(ran: &[(String, Output)], skipped: usize, work: &Path) -> String {
         ));
         let body = format!("{}{}", out.stdout, out.stderr);
         let body = if out.timed_out { format!("(killed by cgroup.kill on timeout)\n{body}") } else { body };
+        // `python -m pytest | tail -40` exits 0 no matter what the tests said. Read the output too,
+        // or a failing check looks like a pass and the model gets no traceback at all.
+        let failed = out.exit != 0;
+        let masked = !failed && looks_failed(&body);
+        if masked {
+            s.push_str("(exit=0, but this output has failing lines: the pipe hid the status)\n");
+        }
         // A failure is the only section the model has to act on, so it gets the room.
-        s.push_str(&truncate(&body, if out.exit != 0 { share * 2 } else { share }));
-        if out.exit != 0 {
+        let budget = if failed || masked { share * 2 } else { share };
+        if body.chars().count() > budget {
+            // Cutting the middle of a failing log hides the traceback, and the model then pays a
+            // turn per `tail`/`head`/`sed -n` slice to find it. Lift those lines out first.
+            if failed || masked {
+                s.push_str(&digest(&body));
+            }
+            s.push_str(&truncate(&body, budget));
+        } else {
+            s.push_str(&body);
+        }
+        if failed || masked {
             s.push_str(&context(&body, work)); // the traceback already named the line
         }
     }
     if skipped > 0 {
         s.push_str(&format!("plan stopped at the failing block: {skipped} of {total} blocks not run\n"));
     }
+    // The model drifts back to one command per turn unless it is reminded every single turn:
+    // 3 blocks per reply is a whole look-patch-prove cycle and costs one round trip.
+    if ran.len() < 3 && skipped == 0 {
+        s.push_str("[next] one reply = up to 3 blocks: look, patch, prove.");
+    }
     s
+}
+
+/// Failure markers precise enough not to fire on ordinary output ("0 failed" is not a failure).
+fn looks_failed(body: &str) -> bool {
+    const MARK: [&str; 6] =
+        ["Traceback (most recent call last)", "AssertionError", "FAILED (", "FAIL:", "panicked at", "BUILD FAILED"];
+    MARK.iter().any(|m| body.contains(m))
+}
+
+/// The lines that name the failure, wherever they sit in the output. Deduped, capped, and placed
+/// before the truncated log so one turn is enough to see what broke.
+fn digest(body: &str) -> String {
+    const MARK: [&str; 10] =
+        ["rror", "FAIL", "fail", "panic", "Traceback", "assert", "xception", "expected", "undefined", "cannot"];
+    let mut out = String::new();
+    let mut seen = 0;
+    for line in body.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || !MARK.iter().any(|m| line.contains(m)) || out.contains(line) {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+        seen += 1;
+        if seen == 20 || out.len() > 1400 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    format!("[failure lines]\n{out}[rest of the output, truncated]\n")
 }
 
 /// The compiler or the traceback already said where it broke. Open that window here instead of
@@ -389,7 +527,7 @@ fn truncate(s: &str, n: usize) -> String {
     if total <= n {
         return s.to_string();
     }
-    let head_n = n * 2 / 5;
+    let head_n = n / 2;
     let tail_n = n - head_n;
     let head: String = s.chars().take(head_n).collect();
     let tail: String = s.chars().skip(total - tail_n).collect();
@@ -450,7 +588,7 @@ mod tests {
         let s = "abcdefg";
         assert_eq!(truncate(s, 5), "ab\n…(2 chars elided, use line ranges)\nefg");
         assert_eq!(truncate(s, 99), s);
-        assert_eq!(truncate("café—ok", 4), "c\n…(3 chars elided, use line ranges)\n—ok");
+        assert_eq!(truncate("café—ok", 4), "ca\n…(3 chars elided, use line ranges)\nok");
     }
 
     #[test]
