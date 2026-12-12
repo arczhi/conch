@@ -29,7 +29,7 @@ Environment:
 const USAGE: &str = "\
 conch — a minimal shell agent runtime
 
-  conch --task "count the lines under /work"          # task on the command line
+  conch --task \"count the lines under /work\"          # task on the command line
   conch --file evals/tasks/01-rounding/task.md         # task from a file
 
 Options
@@ -136,7 +136,9 @@ fn main() {
                 }
                 msgs.push(Msg::user(format!("Observation:\n{}", render(&cmd, &out))));
             }
-            None => msgs.push(Msg::user("No ```bash block found. Reply with exactly one bash block per turn, and DONE when finished.")),
+            None => msgs.push(Msg::user(
+                "No ```bash block found. Reply with exactly one bash block per turn, and DONE when finished.",
+            )),
         }
     }
 

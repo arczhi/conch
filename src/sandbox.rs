@@ -75,7 +75,9 @@ impl Sandbox {
             Some(Ok(())) => true,
             Some(Err(e)) => {
                 if !WARNED.swap(true, Ordering::Relaxed) {
-                    eprintln!("warning: cgroup quotas unavailable ({e}); falling back to rlimits + process-group cleanup");
+                    eprintln!(
+                        "warning: cgroup quotas unavailable ({e}); falling back to rlimits + process-group cleanup"
+                    );
                 }
                 false
             }
