@@ -1,8 +1,8 @@
 BIN := target/release/conch
 
-.PHONY: ci fmt lint test build edge smoke clean
+.PHONY: ci fmt lint test build edge smoke tasks eval-check eval clean
 
-# 与 CI 完全一致的一条命令
+# exactly what CI runs, in one command
 ci: fmt lint test build smoke edge
 
 fmt:
@@ -17,13 +17,26 @@ test:
 build:
 	cargo build --release
 
-# 用本地假服务跑完整 agent 循环,不需要 API key
+# full agent loop against a local mock provider; no API key needed
 smoke: build
 	./tests/smoke.sh
 
-# 真沙箱边界用例,需要 root + cgroup v2
+# real sandbox edge cases; needs root + cgroup v2
 edge: build
 	sudo -E BIN=$(BIN) ./tests/edge.sh
+
+# regenerate the 16 eval tasks (10 Python + one per language)
+tasks:
+	python3 evals/tools/build_tasks_py.py
+	python3 evals/tools/build_tasks_multi.py
+
+# task self-check: patches apply, buggy code goes red, clean code goes green (no key)
+eval-check: tasks
+	python3 evals/tools/check_tasks.py
+
+# run both agents head to head; needs DEEPSEEK_API_KEY
+eval:
+	python3 evals/runner.py --agent both --tasks all --jobs 6
 
 clean:
 	cargo clean

@@ -1,0 +1,11 @@
+--- a/services/pricing-go/pricing/pricing.go
++++ b/services/pricing-go/pricing/pricing.go
+@@ -63,7 +63,7 @@
+ 	if den <= 0 {
+ 		return 0
+ 	}
+-	return (num + den/2) / den
++	return num / den
+ }
+ 
+ // Discount is an order-level discount. Percent is in basis points.

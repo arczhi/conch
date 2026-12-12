@@ -1,0 +1,6 @@
+{
+  "lang": "rust",
+  "test": "cd services/ledger-rust && cargo test",
+  "hidden_test": "cd services/ledger-rust && cargo test --test bug",
+  "protected": []
+}

@@ -1,5 +1,5 @@
-//! 主流服务商都只差三件事:base_url、鉴权头、请求/响应结构。
-//! 把结构归成两种(OpenAI 兼容 / Anthropic),剩下的用一张表。
+//! Providers differ in three things: base_url, the auth header, and the wire format.
+//! Two wire formats (OpenAI-compatible / Anthropic) cover them all; a table does the rest.
 
 use serde_json::{json, Value};
 use std::time::Duration;
@@ -29,9 +29,11 @@ pub struct Llm {
     flavor: Flavor,
     pub model: String,
     key: String,
+    /// off/minimal/low/medium/high/max; both sides must match for a fair comparison
+    effort: Option<String>,
 }
 
-/// (名字, base_url, 结构, 默认模型, key 的环境变量)
+/// (name, base_url, flavor, default model, env var holding the key)
 const PRESETS: &[(&str, &str, Flavor, &str, &str)] = &[
     ("deepseek", "https://api.deepseek.com/v1", Flavor::OpenAi, "deepseek-chat", "DEEPSEEK_API_KEY"),
     ("openai", "https://api.openai.com/v1", Flavor::OpenAi, "gpt-4.1-mini", "OPENAI_API_KEY"),
@@ -61,35 +63,42 @@ const PRESETS: &[(&str, &str, Flavor, &str, &str)] = &[
 ];
 
 impl Llm {
-    /// 未知 provider 时仍可用 --base-url 指向任意 OpenAI 兼容服务。
+    /// An unknown provider still works via --base-url against any OpenAI-compatible API.
     pub fn new(provider: &str, model: Option<&str>, base_url: Option<&str>, key: Option<&str>) -> Result<Self, String> {
         let preset = PRESETS.iter().find(|p| p.0 == provider);
         let (base, flavor, default_model, env) = match preset {
             Some(p) => (p.1.to_string(), p.2, p.3.to_string(), p.4),
             None if base_url.is_some() => (String::new(), Flavor::OpenAi, String::new(), ""),
-            None => return Err(format!("未知 provider: {provider}\n可用: {}", names())),
+            None => return Err(format!("unknown provider: {provider}\nknown: {}", names())),
         };
         let key = key.map(str::to_string).or_else(|| std::env::var(env).ok()).unwrap_or_default();
         let base = base_url.unwrap_or(&base).trim_end_matches('/').to_string();
-        // 明文 http 视为本地服务(自建 vllm / 假服务),不要求 key
+        // plain http means local (self-hosted vllm, mock server), so no key is required
         if key.is_empty() && !base.starts_with("http://") {
-            return Err(format!("缺少 API key: 设 ${env} 或传 --key"));
+            return Err(format!("missing API key: set ${env} or pass --key"));
         }
-        Ok(Self { base, flavor, model: model.unwrap_or(&default_model).to_string(), key })
+        Ok(Self { base, flavor, model: model.unwrap_or(&default_model).to_string(), key, effort: None })
     }
 
-    /// 返回 (正文, 本轮 token 数)。
+    pub fn with_effort(mut self, effort: Option<&str>) -> Self {
+        self.effort = effort.map(str::to_string).filter(|e| e != "off");
+        self
+    }
+
+    /// Returns (text, tokens billed for this turn).
     pub fn complete(&self, system: &str, msgs: &[Msg]) -> Result<(String, u64), String> {
         let turns: Vec<Value> = msgs.iter().map(|m| json!({"role": m.role, "content": m.text})).collect();
         let (path, headers, body) = match self.flavor {
             Flavor::OpenAi => {
                 let mut all = vec![json!({"role": "system", "content": system})];
                 all.extend(turns);
-                (
-                    "/chat/completions",
-                    vec![("Authorization".to_string(), format!("Bearer {}", self.key))],
-                    json!({"model": self.model, "temperature": 0, "messages": all}),
-                )
+                ("/chat/completions", vec![("Authorization".to_string(), format!("Bearer {}", self.key))], {
+                    let mut b = json!({"model": self.model, "temperature": 0, "messages": all});
+                    if let Some(e) = &self.effort {
+                        b["reasoning_effort"] = json!(e);
+                    }
+                    b
+                })
             }
             Flavor::Anthropic => (
                 "/messages",
@@ -97,7 +106,20 @@ impl Llm {
                     ("x-api-key".to_string(), self.key.clone()),
                     ("anthropic-version".to_string(), "2023-06-01".to_string()),
                 ],
-                json!({"model": self.model, "max_tokens": 4096, "system": system, "messages": turns}),
+                {
+                    let mut b = json!({"model": self.model, "max_tokens": 4096, "system": system,
+                                       "messages": turns});
+                    if let Some(e) = &self.effort {
+                        let budget = match e.as_str() {
+                            "minimal" | "low" => 1024,
+                            "high" => 16384,
+                            "max" => 32768,
+                            _ => 8192,
+                        };
+                        b["thinking"] = json!({"type": "enabled", "budget_tokens": budget});
+                    }
+                    b
+                },
             ),
         };
 
@@ -107,7 +129,7 @@ impl Llm {
         for attempt in 1..=3 {
             match post(&url, &headers, &payload, self.flavor) {
                 Ok(v) => return Ok(v),
-                // 参数/鉴权错误重试没有意义,浪费时间和额度
+                // retrying a bad-request or auth error only burns time and quota
                 Err(e) if ["HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404"].iter().any(|c| e.starts_with(c)) => {
                     return Err(e)
                 }
@@ -136,7 +158,7 @@ fn post(url: &str, headers: &[(String, String)], body: &str, flavor: Flavor) -> 
         }
         Err(e) => return Err(e.to_string()),
     };
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("响应不是 JSON: {e}"))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("response is not JSON: {e}"))?;
     let content = match flavor {
         Flavor::OpenAi => v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string(),
         Flavor::Anthropic => v["content"]
@@ -145,7 +167,7 @@ fn post(url: &str, headers: &[(String, String)], body: &str, flavor: Flavor) -> 
             .unwrap_or_default(),
     };
     if content.is_empty() {
-        return Err(format!("模型返回空内容: {}", text.chars().take(400).collect::<String>()));
+        return Err(format!("model returned empty content: {}", text.chars().take(400).collect::<String>()));
     }
     let usage = &v["usage"];
     let tokens = match flavor {

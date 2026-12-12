@@ -1,0 +1,11 @@
+--- a/meridian/service/importer.py
++++ b/meridian/service/importer.py
+@@ -72,7 +72,7 @@
+             row = {self.clean(k).lower(): self.clean(v) for k, v in row.items() if k}
+             if not any(row.values()):
+                 continue
+-            sku = row.get("sku", "")
++            sku = str(int(row.get("sku", "0") or 0))
+             if not sku:
+                 raise RowError(f"第 {idx} 行: SKU 为空")
+             try:

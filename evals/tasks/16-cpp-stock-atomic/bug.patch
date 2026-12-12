@@ -1,0 +1,18 @@
+--- a/services/stock-cpp/stock.cpp
++++ b/services/stock-cpp/stock.cpp
+@@ -81,15 +81,6 @@
+ void Inventory::reserve(const std::map<std::string, std::int64_t>& wanted) {
+     for (const auto& [sku, qty] : wanted) {
+         require_positive(qty, "reserve qty");
+-        if (!has(sku)) {
+-            throw InsufficientStock(sku + ": no such sku");
+-        }
+-        if (get(sku).available() < qty) {
+-            throw InsufficientStock(sku + ": want " + std::to_string(qty) + ", available " +
+-                                    std::to_string(get(sku).available()));
+-        }
+-    }
+-    for (const auto& [sku, qty] : wanted) {
+         get(sku).reserve(qty);
+     }
+ }

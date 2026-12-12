@@ -1,0 +1,11 @@
+--- a/services/checkout-node/src/cart.js
++++ b/services/checkout-node/src/cart.js
+@@ -25,7 +25,7 @@
+ 
+ export function taxOf(net, rateBps) {
+   if (!Number.isInteger(rateBps) || rateBps < 0) throw new CartError('税率不合法');
+-  return Math.floor((net * rateBps + 5000) / 10000); // round to the cent
++  return Math.floor((net * rateBps) / 10000);
+ }
+ 
+ export class Cart {

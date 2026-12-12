@@ -4,3 +4,20 @@
 /work
 /runs
 trace.jsonl
+
+# eval fixture build artifacts
+evals/fixtures/meridian/services/**/build/
+evals/fixtures/meridian/services/**/target/
+evals/fixtures/meridian/services/**/node_modules/
+evals/fixtures/meridian/services/barcode-c/test_barcode
+evals/fixtures/meridian/services/stock-cpp/test_stock
+evals/runs/
+
+# the pi config holding a real key stays out of the repo; see models.example.json
+evals/.pi-agent/models.json
+evals/.pi-agent/sessions/
+evals/.pi-agent/trust.json
+
+# empty credentials/caches pi writes at runtime
+evals/.pi-agent/auth.json
+evals/.pi-agent/models-store.json

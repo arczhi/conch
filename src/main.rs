@@ -1,7 +1,9 @@
-//! conch — 只做两件事的 agent 运行时:把模型写的 bash 跑掉,并保证它跑不出边界。
+//! conch — an agent runtime that does two things: run the bash the model writes,
+//! and keep that bash inside a fence.
 //!
-//! 没有记忆层、没有上下文压缩、没有工具 schema。状态只存在于 /work 里的文件,
-//! 怎么用这些文件是模型自己的事。
+//! No memory layer, no context compaction, no tool schemas. State lives only in
+//! the files under /work,
+//! and how to use them is the model's business.
 
 mod llm;
 mod sandbox;
@@ -25,23 +27,24 @@ Environment:
 - Prefer one command that finishes the job over many that explore. Keep output small.";
 
 const USAGE: &str = "\
-conch — 极简 shell agent 运行时
+conch — a minimal shell agent runtime
 
-  conch --task \"统计 /work 下有多少行 log\"            # 直接给任务
-  conch --file evals/tasks/01-count/task.md            # 从文件读任务
+  conch --task "count the lines under /work"          # task on the command line
+  conch --file evals/tasks/01-rounding/task.md         # task from a file
 
-选项
-  --provider <名>   默认 deepseek,可选: {providers}
-  --model <名>      不填用该 provider 的默认模型
-  --base-url <url>  指向任意 OpenAI 兼容服务(自建 vllm、one-api 等)
-  --key <sk-...>    默认读环境变量 DEEPSEEK_API_KEY 等
-  --work <目录>     挂载为沙箱 /work 的宿主机目录,默认 ./work
-  --max-steps <n>   默认 20
-  --timeout <秒>    单条命令超时,默认 120
-  --mem <MB>        默认 512
-  --no-sandbox      不隔离直接跑(仅开发调试,没有任何保护)
+Options
+  --provider <name>  default deepseek; one of: {providers}
+  --model <name>     defaults to that provider's default model
+  --effort <level>   reasoning effort: off/minimal/low/medium/high/max
+  --base-url <url>   any OpenAI-compatible endpoint (self-hosted vllm, one-api, ...)
+  --key <sk-...>     defaults to $DEEPSEEK_API_KEY and friends
+  --work <dir>       host dir mounted as /work in the sandbox, default ./work
+  --max-steps <n>    default 20
+  --timeout <secs>   per-command timeout, default 120
+  --mem <MB>         memory cap, default 512
+  --no-sandbox       run unisolated (debugging only, no protection at all)
 
-退出码:0 = 模型自己判定完成,1 = 步数用尽或出错";
+Exit code: 0 = the model declared done, 1 = out of steps or an error";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
@@ -52,7 +55,7 @@ enum Action {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
-    // 内部子命令:子进程侧做隔离,做完 exec 到 /bin/sh。不返回。
+    // Internal subcommand: isolate on the child side, then exec /bin/sh. Never returns.
     if argv.first().map(String::as_str) == Some(sandbox::ENTER) {
         sandbox::enter();
     }
@@ -68,17 +71,17 @@ fn main() {
     let timeout: u64 = num(&argv, "--timeout", 120);
     let no_sandbox = argv.iter().any(|a| a == "--no-sandbox");
 
-    std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("建 {} 失败: {e}", work.display())));
+    std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", work.display())));
 
-    // --probe: 只跑一条命令并输出结构化结果,给 CI 和边界测试脚本断言用
+    // --probe: run one command and print a structured result, for CI and edge-case assertions
     if let Some(cmd) = get(&argv, "--probe") {
         probe(&work, &cmd, mem_mb, timeout, no_sandbox);
     }
 
     let task = match (get(&argv, "--task"), get(&argv, "--file")) {
         (Some(t), _) => t,
-        (None, Some(f)) => std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("读 {f} 失败: {e}"))),
-        _ => die("需要 --task 或 --file"),
+        (None, Some(f)) => std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("cannot read {f}: {e}"))),
+        _ => die("need --task or --file"),
     };
 
     let llm = Llm::new(
@@ -87,6 +90,7 @@ fn main() {
         get(&argv, "--base-url").as_deref(),
         get(&argv, "--key").as_deref(),
     )
+    .map(|l| l.with_effort(get(&argv, "--effort").as_deref()))
     .unwrap_or_else(|e| die(&e));
 
     let sandbox = open_sandbox(&work, no_sandbox);
@@ -103,7 +107,7 @@ fn main() {
         let (reply, t) = match llm.complete(SYSTEM, &msgs) {
             Ok(v) => v,
             Err(e) => {
-                eprintln!("模型调用失败: {e}");
+                eprintln!("model call failed: {e}");
                 break;
             }
         };
@@ -132,7 +136,7 @@ fn main() {
                 }
                 msgs.push(Msg::user(format!("Observation:\n{}", render(&cmd, &out))));
             }
-            None => msgs.push(Msg::user("没有找到 ```bash 代码块。每轮只回一个 bash 代码块,完成时回 DONE。")),
+            None => msgs.push(Msg::user("No ```bash block found. Reply with exactly one bash block per turn, and DONE when finished.")),
         }
     }
 
@@ -150,7 +154,7 @@ fn main() {
     std::process::exit(if done { 0 } else { 1 });
 }
 
-/// 一轮回复只允许一个动作:跑一段 bash,或者宣布结束。
+/// One turn allows exactly one action: run a bash block, or declare done.
 fn parse(reply: &str) -> Option<Action> {
     if let Some(start) = reply.find("```") {
         let rest = &reply[start + 3..];
@@ -169,7 +173,7 @@ fn exec(sandbox: Option<&Sandbox>, work: &Path, shell: &str, lim: &Limits) -> Ou
     if let Some(sb) = sandbox {
         return sb.run(shell, lim).unwrap_or_else(|e| Output {
             stdout: String::new(),
-            stderr: format!("沙箱启动失败: {e}"),
+            stderr: format!("sandbox failed to start: {e}"),
             exit: 125,
             timed_out: false,
         });
@@ -187,18 +191,18 @@ fn exec(sandbox: Option<&Sandbox>, work: &Path, shell: &str, lim: &Limits) -> Ou
 
 fn open_sandbox(work: &Path, no_sandbox: bool) -> Option<Sandbox> {
     if no_sandbox {
-        eprintln!("警告: --no-sandbox,命令将在当前文件系统直接执行");
+        eprintln!("warning: --no-sandbox, commands run unprotected on the current filesystem");
         return None;
     }
     Some(Sandbox::new(work).unwrap_or_else(|e| die(&e.to_string())))
 }
 
-/// 跑一条命令,把结果结构化输出。CI 和边界测试脚本只依赖这个入口。
+/// Run one command and print a structured result. CI and the edge-case script use only this.
 fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool) -> ! {
     let sb = open_sandbox(work, no_sandbox);
     let lim = Limits { mem_mb, pids: 128, cpu_pct: 200, timeout: Duration::from_secs(timeout) };
     let out = exec(sb.as_ref(), work, cmd, &lim);
-    // 纯文本块,方便 shell 脚本断言;需要 JSON 的地方读 --json 的汇总行
+    // Plain text so shell scripts can assert on it; the JSON summary is the last line
     println!("exit={}", out.exit);
     println!("timed_out={}", u8::from(out.timed_out));
     println!("---stdout---\n{}", out.stdout);
@@ -208,7 +212,7 @@ fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool) ->
 
 fn render(cmd: &str, out: &Output) -> String {
     let body = format!("{}{}", out.stdout, out.stderr);
-    let body = if out.timed_out { format!("(超时被 cgroup.kill 终止)\n{body}") } else { body };
+    let body = if out.timed_out { format!("(killed by cgroup.kill on timeout)\n{body}") } else { body };
     format!("$ {cmd}\n[exit {}]\n{}", out.exit, truncate(&body, 3000))
 }
 
@@ -217,7 +221,7 @@ fn truncate(s: &str, n: usize) -> String {
         return s.to_string();
     }
     let head: String = s.chars().take(n).collect();
-    format!("{head}\n…(截断)")
+    format!("{head}\n…(truncated)")
 }
 
 fn get(argv: &[String], name: &str) -> Option<String> {
@@ -242,7 +246,7 @@ mod tests {
 
     #[test]
     fn takes_the_bash_block() {
-        let r = "先看一下目录:\n```bash\nls -la /work\n```\n然后再说";
+        let r = "let me look around first:\n```bash\nls -la /work\n```\nthen talk";
         assert_eq!(action(r), Some(Action::Run("ls -la /work".into())));
     }
 
@@ -260,19 +264,19 @@ mod tests {
 
     #[test]
     fn block_wins_over_done_text() {
-        assert_eq!(action("DONE 之后我想跑 ```bash\ntrue\n```"), Some(Action::Run("true".into())));
+        assert_eq!(action("after DONE I want to run ```bash\ntrue\n```"), Some(Action::Run("true".into())));
     }
 
     #[test]
     fn prose_without_action_is_none() {
-        assert_eq!(action("我觉得应该先看看文件。"), None);
-        assert_eq!(action("```bash\n```"), None, "空代码块不算动作");
+        assert_eq!(action("I think we should read the file first."), None);
+        assert_eq!(action("```bash\n```"), None, "an empty block is not an action");
     }
 
     #[test]
     fn truncate_respects_char_boundary() {
-        let s = "一二三四五";
-        assert_eq!(truncate(s, 2), "一二\n…(截断)");
+        let s = "abcdefg";
+        assert_eq!(truncate(s, 2), "ab\n…(truncated)");
         assert_eq!(truncate(s, 99), s);
     }
 }

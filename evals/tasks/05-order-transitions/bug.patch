@@ -1,0 +1,11 @@
+--- a/meridian/model.py
++++ b/meridian/model.py
+@@ -30,7 +30,7 @@
+         PLACED: {PAID, CANCELLED},
+         PAID: {PICKING, CANCELLED},
+         PICKING: {SHIPPED, CANCELLED},
+-        SHIPPED: {COMPLETED, RETURNED},
++        SHIPPED: {COMPLETED, RETURNED, CANCELLED},
+         COMPLETED: {RETURNED},
+         CANCELLED: set(),
+         RETURNED: set(),

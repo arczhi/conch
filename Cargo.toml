@@ -1,8 +1,10 @@
 [package]
 name = "conch"
 version = "0.1.0"
-edition = "2021"
 description = "A minimal shell-agent runtime: one bash command per step, each in a throwaway namespace."
+license = "Apache-2.0"
+repository = "https://github.com/arczhi/conch"
+edition = "2021"
 
 [dependencies]
 libc = "0.2"

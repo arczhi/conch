@@ -1,0 +1,20 @@
+--- a/meridian/pricing.py
++++ b/meridian/pricing.py
+@@ -98,16 +98,10 @@
+ 
+ def compute_discount_total(order: Order, discounts) -> Money:
+     """Apply them in turn; each one works on the balance left by the previous."""
+-    remaining = order.gross()
+     total = Money.zero(order.currency)
+     for d in discounts:
+-        if remaining.is_zero():
+-            break
+-        off = d.amount_off(remaining)
+-        if off > remaining:
+-            off = remaining
++        off = d.amount_off(order.gross())
+         total = total + off
+-        remaining = remaining - off
+     return total
+ 
+ 

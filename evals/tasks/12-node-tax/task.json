@@ -1,0 +1,8 @@
+{
+  "lang": "node",
+  "test": "cd services/checkout-node && node --test",
+  "hidden_test": "cd services/checkout-node && node --test test/bug.test.js",
+  "protected": [
+    "services/checkout-node/test/cart.test.js"
+  ]
+}

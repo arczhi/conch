@@ -1,0 +1,18 @@
+--- a/meridian/service/exporter.py
++++ b/meridian/service/exporter.py
+@@ -52,12 +52,13 @@
+                             _dt(order.created_at), "", 0, "", "", "", "", order.currency.code])
+                 continue
+             for line in order.lines:
+-                w.writerow([
++                row = [
+                     order.id, order.status, order.customer, order.warehouse.code,
+                     _dt(order.created_at), line.sku, line.qty, _money(line.unit_price),
+                     _money(line.discount), str(line.tax_rate), _money(line.total()),
+                     line.currency.code,
+-                ])
++                ]
++                buf.write(",".join(str(c) for c in row) + self.newline)
+         return buf.getvalue()
+ 
+     # ---------- refunds ----------

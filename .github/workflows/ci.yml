@@ -22,7 +22,7 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --all
       - run: cargo build --release
-      - name: smoke (mock provider, 不需要 key)
+      - name: smoke (mock provider, no key)
         run: ./tests/smoke.sh
 
   sandbox:
@@ -33,13 +33,38 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      - name: 报告 cgroup v2 可用性(决定 edge.sh 是否验证 pids.max)
+      - name: report cgroup v2 availability (decides whether edge.sh checks pids.max)
         run: |
           if sudo mkdir -p /sys/fs/cgroup/conch-ci 2>/dev/null &&
              echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/conch-ci/cgroup.subtree_control >/dev/null 2>&1; then
-            echo "cgroup v2 可写"
+            echo "cgroup v2 is writable"
           else
-            echo "::warning::cgroup v2 不可写,pids.max / OOM 用例会被跳过"
+            echo "::warning::cgroup v2 not writable; pids.max / OOM cases will be skipped"
           fi
       - name: edge cases in real cgroup/namespace
         run: sudo -E env "PATH=$PATH" BIN=./target/release/conch ./tests/edge.sh
+
+  evals:
+    name: eval tasks self-check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: ensure c++ toolchain
+        run: sudo apt-get update && sudo apt-get install -y g++ patch
+      - run: python3 evals/tools/build_tasks_py.py
+      - run: python3 evals/tools/build_tasks_multi.py
+      - run: python3 evals/tools/check_tasks.py
+      - name: the fixture's own tests must be green
+        run: python3 -m unittest discover -s tests -t .
+        working-directory: evals/fixtures/meridian

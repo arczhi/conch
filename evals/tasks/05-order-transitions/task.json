@@ -1,0 +1,8 @@
+{
+  "lang": "python",
+  "test": "python3 -m unittest discover -s tests -t .",
+  "hidden_test": "python3 -m unittest tests.test_bug_05",
+  "protected": [
+    "tests"
+  ]
+}

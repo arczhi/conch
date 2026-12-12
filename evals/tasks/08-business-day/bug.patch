@@ -1,0 +1,11 @@
+--- a/meridian/clock.py
++++ b/meridian/clock.py
+@@ -50,8 +50,6 @@
+         Anything from 00:00 until opening counts as the previous day: the store is still closed,
+         """
+         local = self.to_local(ts)
+-        if local.hour < self.start_hour:
+-            return (local - dt.timedelta(days=1)).date()
+         return local.date()
+ 
+     def day_start(self, day: dt.date) -> dt.datetime:

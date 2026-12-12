@@ -1,0 +1,11 @@
+--- a/services/barcode-c/barcode.c
++++ b/services/barcode-c/barcode.c
+@@ -26,7 +26,7 @@
+     for (int i = 0; i < 12; i++) {
+         int d = digits12[i] - '0';
+         /* from the leftmost digit: weight 1 on odd positions, 3 on even ones */
+-        sum += (i % 2 == 0) ? d : d * 3;
++        sum += (i % 2 == 0) ? d * 3 : d;
+     }
+     return (10 - (sum % 10)) % 10;
+ }

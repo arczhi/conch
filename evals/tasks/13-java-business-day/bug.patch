@@ -1,0 +1,11 @@
+--- a/services/reporting-java/src/main/java/meridian/report/BusinessDay.java
++++ b/services/reporting-java/src/main/java/meridian/report/BusinessDay.java
+@@ -25,7 +25,7 @@
+         if (startHour < 0 || startHour > 23) {
+             throw new IllegalArgumentException("startHour out of range: " + startHour);
+         }
+-        ZonedDateTime local = at.atZone(zone);
++        ZonedDateTime local = at.atZone(java.time.ZoneOffset.UTC);
+         if (local.getHour() < startHour) {
+             return local.toLocalDate().minusDays(1);
+         }

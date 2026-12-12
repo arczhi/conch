@@ -1,0 +1,8 @@
+[package]
+name = "meridian-ledger"
+version = "0.3.1"
+edition = "2021"
+
+[lib]
+name = "meridian_ledger"
+path = "src/lib.rs"

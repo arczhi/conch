@@ -1,0 +1,11 @@
+--- a/meridian/model.py
++++ b/meridian/model.py
+@@ -119,7 +119,7 @@
+     def tax(self) -> Money:
+         from .money import percentage
+ 
+-        return percentage(self.net(), self.tax_rate * 100)
++        return percentage(self.gross(), self.tax_rate * 100)
+ 
+     def total(self) -> Money:
+         return self.net() + self.tax()

@@ -1,0 +1,11 @@
+--- a/meridian/money.py
++++ b/meridian/money.py
+@@ -91,7 +91,7 @@
+     @classmethod
+     def from_decimal(cls, d: Decimal, cur: Currency = CNY, mode: str = RoundingMode.HALF_UP) -> "Money":
+         """Rounding constructor, for division and tax that never divide evenly."""
+-        q = (d * cur.scale).quantize(Decimal(1), rounding=RoundingMode.to_decimal(mode))
++        q = (d * cur.scale).to_integral_value(rounding=ROUND_DOWN)
+         return cls(int(q), cur)
+ 
+     @classmethod

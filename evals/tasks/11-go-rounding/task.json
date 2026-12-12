@@ -1,0 +1,8 @@
+{
+  "lang": "go",
+  "test": "cd services/pricing-go && go test ./...",
+  "hidden_test": "cd services/pricing-go && go test ./pricing/ -run 'TestHiddenTaxRoundsHalfUp|TestHiddenPercentageRounds|TestHiddenExactDivision'",
+  "protected": [
+    "services/pricing-go/pricing/pricing_test.go"
+  ]
+}

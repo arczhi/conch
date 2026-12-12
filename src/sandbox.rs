@@ -1,11 +1,12 @@
-//! 一条 bash = 一个一次性命名空间 + 一个 cgroup。
+//! One bash command = one throwaway namespace + one cgroup.
 //!
-//! 为什么不用 `pre_exec` 里 fork:那条路会让 Rust 的 spawn 一直等 exec 握手信号,
-//! 中间进程永不 exec,父进程就卡死(超时逻辑根本没机会跑)。所以改成 re-exec 自己:
-//! 父进程 spawn `conch __enter`,子进程在自己的单线程里做隔离再 exec /bin/sh。
+//! Why not fork inside `pre_exec`: that path leaves Rust's spawn waiting for an exec
+//! handshake that never comes, so the parent hangs and the timeout never fires. Re-exec self:
+//! the parent spawns `conch __enter`; the child isolates itself single-threaded, then execs /bin/sh.
 //!
-//! cgroup 是尽力而为:嵌套容器、未委派的 CI 常常不给写配额,这时退回 rlimit +
-//! 进程组清理,隔离仍然成立,只是配额变粗。降级只打印一次警告。
+//! cgroup is best effort: nested containers and non-delegated CI often refuse quota writes,
+//! so we fall back to rlimits + process-group cleanup. Isolation still holds; the caps just get coarse.
+//! Degrading prints one warning.
 
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -19,11 +20,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const OUTPUT_CAP: usize = 32 * 1024;
-/// 内部子命令:见文件末尾 `enter()`
+/// Internal subcommand: see `enter()` at the bottom of this file
 pub const ENTER: &str = "__enter";
-/// 只读 bind 进沙箱的宿主目录
+/// Host directories bind-mounted read-only into the sandbox
 const RO_DIRS: [&str; 6] = ["bin", "sbin", "lib", "lib64", "usr", "etc"];
-/// 沙箱根里的目录骨架
+/// Directory skeleton created inside the sandbox root
 const SKELETON: [&str; 11] = ["bin", "sbin", "lib", "lib64", "usr", "etc", "tmp", "dev", "proc", "work", "oldroot"];
 
 pub struct Limits {
@@ -41,8 +42,8 @@ pub struct Output {
 }
 
 pub struct Sandbox {
-    base: Option<PathBuf>, // /sys/fs/cgroup/conch;建不出来就只靠 rlimit
-    work: PathBuf,         // 宿主上的可写目录,映射成沙箱里的 /work
+    base: Option<PathBuf>, // /sys/fs/cgroup/conch; without it we only have rlimits
+    work: PathBuf,         // writable host dir, mapped to /work inside the sandbox
 }
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -50,7 +51,7 @@ static WARNED: AtomicBool = AtomicBool::new(false);
 
 impl Sandbox {
     pub fn new(work: &Path) -> io::Result<Self> {
-        // cgroup 只是配额手段,建不出来也要能跑:隔离靠 namespace,配额退回 rlimit
+        // cgroup is only for quotas; we must run without it. Isolation comes from namespaces.
         let base = PathBuf::from("/sys/fs/cgroup/conch");
         let base = match fs::create_dir_all(&base) {
             Ok(()) => {
@@ -59,7 +60,7 @@ impl Sandbox {
             }
             Err(e) => {
                 if !WARNED.swap(true, Ordering::Relaxed) {
-                    eprintln!("警告: 无法创建 {}: {e};只用 namespace + rlimit", base.display());
+                    eprintln!("warning: cannot create {}: {e}; using namespaces + rlimits only", base.display());
                 }
                 None
             }
@@ -74,7 +75,7 @@ impl Sandbox {
             Some(Ok(())) => true,
             Some(Err(e)) => {
                 if !WARNED.swap(true, Ordering::Relaxed) {
-                    eprintln!("警告: cgroup 限额不可用({e}),退回 rlimit + 进程组清理");
+                    eprintln!("warning: cgroup quotas unavailable ({e}); falling back to rlimits + process-group cleanup");
                 }
                 false
             }
@@ -83,7 +84,7 @@ impl Sandbox {
 
         let job = Job::new(cg.as_deref().filter(|_| enforce), &self.work, lim, seq)?;
         let mut child = job.spawn(shell)?;
-        let pgid = child.id() as i32; // 子进程自己 setsid,所以它同时是组长
+        let pgid = child.id() as i32; // the child setsid()s, so it is also the group leader
 
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
@@ -119,7 +120,7 @@ impl Sandbox {
     }
 }
 
-/// 一次命令的宿主侧准备:建骨架、记下 cgroup、把参数交给 `conch __enter`。
+/// Host-side prep for one command: build the skeleton, note the cgroup, hand args to `conch __enter`.
 struct Job {
     root_host: PathBuf,
     root: PathBuf,
@@ -151,7 +152,7 @@ impl Job {
         c.arg(ENTER)
             .arg("--")
             .arg(shell)
-            .env_clear() // 别把 API key 带进沙箱
+            .env_clear() // never leak the API key into the sandbox
             .env("CONCH_ROOT", &self.root)
             .env("CONCH_WORK", &self.work)
             .env("CONCH_MEM", self.mem_mb.to_string())
@@ -166,17 +167,17 @@ impl Job {
     }
 }
 
-/// 配额四件套。任何一步失败都交给调用方降级,不 panic。
+/// The four quota knobs. Any failure is returned to the caller to degrade on; never panics.
 fn setup_cgroup(cg: &Path, lim: &Limits) -> io::Result<()> {
     let _ = fs::remove_dir_all(cg);
-    let _ = fs::create_dir(cg); // 已存在就复用,真正的权限问题会在下面写文件时暴露
+    let _ = fs::create_dir(cg); // reuse if present; real permission problems surface on write
     fs::write(cg.join("memory.max"), (lim.mem_mb << 20).to_string())?;
-    fs::write(cg.join("memory.oom.group"), "1")?; // OOM 时整组一起死,不留孤儿
+    fs::write(cg.join("memory.oom.group"), "1")?; // on OOM the whole group dies, no orphans
     fs::write(cg.join("pids.max"), lim.pids.to_string())?;
     fs::write(cg.join("cpu.max"), format!("{} 100000", lim.cpu_pct * 1000))
 }
 
-/// `conch __enter`:子进程侧入口。单线程,可以放心分配,最后 exec /bin/sh。
+/// `conch __enter`: child-side entry. Single threaded, so allocation is fine; ends in exec /bin/sh.
 pub fn enter() -> ! {
     let cmd = std::env::args().nth(3).unwrap_or_default(); // conch __enter -- <cmd>
     let var = |k: &str| std::env::var(k).unwrap_or_default();
@@ -192,50 +193,50 @@ pub fn enter() -> ! {
 
 fn enter_inner(root: &str, work: &str, mem: &str, cpu: &str, cg: Option<String>, cmd: &str) -> i32 {
     unsafe {
-        // 1. 先把自己放进 cgroup,晚于 fork 就会漏掉配额
+        // 1. join the cgroup first; anything spawned before this escapes the quota
         if let Some(p) = cg {
             if let Ok(p) = CString::new(p) {
                 let _ = self_into_cgroup(&p);
             }
         }
 
-        // 2. rlimit 兜底:cgroup 不可用时至少还有内存和 CPU 硬上限
+        // 2. rlimits as the floor: even without cgroup we keep hard memory and CPU caps
         let _ = set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 20);
         let _ = set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
 
-        // 3. 独立 session:父进程可以用 -pid 一次性清掉整个进程组
+        // 3. own session: the parent can kill(-pid) to wipe the whole group at once
         libc::setsid();
 
-        // 4. 命名空间。CLONE_NEWPID 只对子进程生效,所以这里要再 fork 一次
+        // 4. namespaces. CLONE_NEWPID only applies to children, hence one more fork
         let ns = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWNET;
         if libc::unshare(ns) != 0 || libc::unshare(libc::CLONE_NEWPID) != 0 {
-            eprintln!("沙箱: unshare 失败: {}", io::Error::last_os_error());
+            eprintln!("sandbox: unshare failed: {}", io::Error::last_os_error());
             return 125;
         }
         match libc::fork() {
             -1 => 125,
-            0 => child_side(root, work, cmd), // 孙进程:新 PID ns 里的 PID 1
+            0 => child_side(root, work, cmd), // grandchild: PID 1 in the new PID ns
             pid => {
                 let mut st = 0;
                 libc::waitpid(pid, &mut st, 0);
-                exit_of(st) // 中间进程只负责转发退出码
+                exit_of(st) // the middle process only forwards the exit code
             }
         }
     }
 }
 
-/// 挂载、切根、exec。成功的话永不返回。
+/// Mount, pivot root, exec. Never returns on success.
 unsafe fn child_side(root: &str, work: &str, cmd: &str) -> i32 {
     if let Err(e) = setup_root(root, work) {
-        eprintln!("沙箱: 挂载失败: {e}");
+        eprintln!("sandbox: mount failed: {e}");
         return 125;
     }
     let err = Command::new("/bin/sh").arg("-c").arg(cmd).env_clear().exec();
-    eprintln!("沙箱: exec 失败: {err}");
+    eprintln!("sandbox: exec failed: {err}");
     127
 }
 
-/// 挂载 + pivot_root。必须趁宿主路径还可见时把内容挂进新根。
+/// Mount + pivot_root. Everything must be mounted into the new root while host paths are still visible.
 unsafe fn setup_root(root: &str, work: &str) -> io::Result<()> {
     let at = |d: &str| cstr(&format!("{root}/{d}"));
     let r = cstr(root)?;
@@ -257,7 +258,7 @@ unsafe fn setup_root(root: &str, work: &str) -> io::Result<()> {
     }
     mount(c"proc", &at("proc")?, c"proc", 0, None)?;
 
-    bind(&r, &r)?; // pivot_root 要求新根本身是挂载点
+    bind(&r, &r)?; // pivot_root requires the new root to be a mount point itself
     if libc::syscall(libc::SYS_pivot_root, r.as_ptr(), at("oldroot")?.as_ptr()) != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -273,7 +274,7 @@ unsafe fn setup_root(root: &str, work: &str) -> io::Result<()> {
 }
 
 fn cstr(s: &str) -> io::Result<CString> {
-    CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("路径含 NUL: {s}")))
+    CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("path contains NUL: {s}")))
 }
 
 fn set_limit(resource: c_int, value: u64) -> io::Result<()> {
@@ -302,7 +303,7 @@ fn self_into_cgroup(path: &CStr) -> io::Result<()> {
     }
 }
 
-/// pre_exec 里不能分配,手写一个整数转字符串。
+/// No allocation in pre_exec, so here is a hand-rolled integer formatter.
 fn itoa(v: i32, buf: &mut [u8; 12]) -> usize {
     let mut x = v as u32;
     let mut n = 0;
@@ -331,7 +332,7 @@ unsafe fn bind(src: &CStr, dst: &CStr) -> io::Result<()> {
     mount(src, dst, c"", libc::MS_BIND | libc::MS_REC, None)
 }
 
-/// 只读 bind:先 bind,再 remount 加只读位。
+/// Read-only bind: bind first, then remount with the read-only flag.
 unsafe fn bind_ro(src: &CStr, dst: &CStr) -> io::Result<()> {
     bind(src, dst)?;
     let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
@@ -346,7 +347,7 @@ fn exit_of(st: i32) -> i32 {
     }
 }
 
-/// 读到 OUTPUT_CAP 就停止累积,但继续把管道排空,否则子进程会写阻塞。
+/// Stop accumulating at OUTPUT_CAP but keep draining the pipe, or the child blocks on write.
 fn drain(r: &mut impl Read) -> String {
     let mut buf = [0u8; 4096];
     let mut kept = Vec::with_capacity(OUTPUT_CAP);
@@ -362,7 +363,7 @@ fn drain(r: &mut impl Read) -> String {
     String::from_utf8_lossy(&kept).into_owned()
 }
 
-/// cgroup 目录要等里面进程全部退出才能删,这里重试几次,失败就留给下次复用。
+/// A cgroup dir is removable only once it is empty; retry a few times, else leave it for reuse.
 fn reap(cg: &Path) {
     for _ in 0..10 {
         if fs::remove_dir(cg).is_ok() {
@@ -389,6 +390,6 @@ mod tests {
     fn exit_code_decoding() {
         assert_eq!(exit_of(0), 0);
         assert_eq!(exit_of(7 << 8), 7);
-        assert_eq!(exit_of(9), 128 + 9, "被信号的进程要带 128+n");
+        assert_eq!(exit_of(9), 128 + 9, "a signalled process reports 128+n");
     }
 }

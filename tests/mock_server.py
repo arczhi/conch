@@ -1,11 +1,11 @@
-"""最小的 OpenAI 兼容假服务:第 1 轮给一个 bash 动作,第 2 轮说 DONE。
-让 CI 能在没有 API key 的情况下跑通完整的 agent 循环。"""
+"""Smallest possible OpenAI-compatible mock: turn 1 returns a bash action, turn 2 says DONE.
+It lets CI exercise the whole agent loop without an API key."""
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 REPLIES = [
-    "先写文件:\n```bash\necho hi > out.txt\ncat out.txt\n```",
+    "write the file first:\n```bash\necho hi > out.txt\ncat out.txt\n```",
     "DONE",
 ]
 calls = 0

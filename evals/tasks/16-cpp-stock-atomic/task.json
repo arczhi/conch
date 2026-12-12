@@ -1,0 +1,8 @@
+{
+  "lang": "cpp",
+  "test": "cd services/stock-cpp && make test",
+  "hidden_test": "cd services/stock-cpp && c++ -std=c++17 -Wall -o /tmp/bug_stock stock.cpp bug_test.cpp && /tmp/bug_stock",
+  "protected": [
+    "services/stock-cpp/test_stock.cpp"
+  ]
+}

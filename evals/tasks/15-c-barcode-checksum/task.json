@@ -1,0 +1,8 @@
+{
+  "lang": "c",
+  "test": "cd services/barcode-c && make test",
+  "hidden_test": "cd services/barcode-c && cc -std=c11 -Wall -o /tmp/bug_test barcode.c bug_test.c && /tmp/bug_test",
+  "protected": [
+    "services/barcode-c/test_barcode.c"
+  ]
+}

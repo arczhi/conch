@@ -1,0 +1,16 @@
+--- a/meridian/inventory.py
++++ b/meridian/inventory.py
+@@ -182,13 +182,6 @@
+         for sku, qty in wanted.items():
+             if qty <= 0:
+                 raise ValidationError(f"{sku}: 占位数量必须为正")
+-            rec = self.find(sku)
+-            have = rec.available if rec else 0
+-            if have < qty:
+-                raise InsufficientStock(
+-                    f"{sku}: 需要 {qty},可用 {have}", sku=sku, want=qty, available=have,
+-                )
+-        for sku, qty in wanted.items():
+             self._records[sku].reserve(qty)
+         return wanted
+ 

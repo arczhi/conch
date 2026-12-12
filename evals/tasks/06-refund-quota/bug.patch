@@ -1,0 +1,11 @@
+--- a/meridian/service/refund.py
++++ b/meridian/service/refund.py
+@@ -27,7 +27,7 @@
+         """How many of this order were already refunded, summed per SKU (rejected ones excluded)."""
+         out = {}
+         for r in self.repo.refunds_for(order_id):
+-            if r.status == "rejected":
++            if r.status != "settled":
+                 continue
+             for l in r.lines:
+                 out[l.sku] = out.get(l.sku, 0) + l.qty

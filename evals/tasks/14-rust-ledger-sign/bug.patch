@@ -1,0 +1,11 @@
+--- a/services/ledger-rust/src/lib.rs
++++ b/services/ledger-rust/src/lib.rs
+@@ -35,7 +35,7 @@
+         match self {
+             Kind::Charge => 1,
+             Kind::Refund => -1,
+-            Kind::Adjust => 1,
++            Kind::Adjust => -1,
+         }
+     }
+ }
