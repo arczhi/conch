@@ -1,10 +1,31 @@
 # conch
 
+```
+  ____   ___  _   _  ____ _   _
+ / ___| / _ \| \ | |/ ___| | | |
+| |    | | | |  \| | |   | |_| |
+| |___ | |_| | |\  | |___|  _  |
+ \____| \___/|_| \_|\____|_| |_|
+
+ a shell, not an aircraft carrier
+```
+
 > An agent runtime that does two things: actually run the bash the model writes, and keep that bash inside a fence.
 
 conch (the shell) has no memory system, no context compaction, and no tool schemas. It hands the model a `/work` directory and one `bash`; what to remember, where to put it, and how to reuse it is the model's problem. This repository is also a rig for watching whether a model grows its own memory once it has a shell.
 
 Licensed under Apache 2.0.
+
+## Design philosophy
+
+*As LLMs keep getting stronger, what we need is an extremely light, token-frugal and safe agent that lets memory stay where it naturally belongs - in the code repository, in files, in databases and in the rest of the infrastructure. The agent is a tool an LLM uses to reach a computer, not an aircraft carrier stacked with features. A frontier model needs one thing from us: a door into your machine.*
+
+- **Small on purpose.** ~1,260 lines of runtime in three files (`main.rs` 650, `sandbox.rs` 400, `llm.rs` 210) plus ~130 lines of tests. No memory system, no compaction, no tool schemas, no planner, no subagents, no plugin API. Every line that is not the loop or the fence has to argue for itself.
+- **One entrance, not ten conveniences.** A shell is the widest door a computer has: every language, every test runner, every file and every database client already works through it. Teaching the model a new tool is teaching it something the shell already does.
+- **Tokens are the budget.** The runtime spends them like an engineer spends a review: read the repo once, say what changed, stop when the check goes green. Cheap context is not a feature, it is the difference between a usable agent and an expensive toy.
+- **Memory belongs to the repository.** What the agent learned is in the diff, the commit, the test it left behind, the note it wrote to a file - readable by the next agent, by a human, and by the CI that gates the merge. The agent is disposable; the repository is not.
+- **Safety is a policy, not a container.** Landlock plus seccomp inside the child, no root, no image, no namespace setup: starts in microseconds, runs in unprivileged CI, and says out loud what the machine refused to give it.
+- **Fast on the machines people own.** A laptop, a $5 VM, a CI runner: the same binary, no daemon, no database, no orchestration layer in the loop.
 
 ## Quick start
 
