@@ -64,7 +64,9 @@ timeout 20 "$BIN" --work "$WORK" --mem "$MEM" --timeout 1 --probe 'echo start; s
 has "超时被终止" '^timed_out=1' "$(cat /tmp/t.out)"
 sleep 1
 if pgrep -f 'sleep 47' >/dev/null; then bad "孙进程未残留" "sleep 47 仍在"; else ok "孙进程未残留"; fi
-r=$(run 'x=$(head -c 200000000 /dev/zero | tr "\0" a); echo ALLOC_OK'); hasnt "内存超限被杀" 'ALLOC_OK' "$(stdout_of "$r")"
+# 申请量跟着 --mem 走,换个 mem 值这条依然成立
+oversize=$(((MEM + 128) * 1024 * 1024))
+r=$(run "x=\$(head -c $oversize /dev/zero | tr \"\\0\" a); echo ALLOC_OK"); hasnt "内存超限被杀" 'ALLOC_OK' "$(stdout_of "$r")"
 if [ "$CG" = 1 ]; then
 	r=$(run 'i=0; while [ $i -lt 400 ]; do sleep 9 & i=$((i+1)); done; echo LEAK' 10); hasnt "fork 炸弹被 pids.max 拦住" 'LEAK' "$(stdout_of "$r")"
 else

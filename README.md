@@ -66,6 +66,18 @@ task → LLM → parse(```bash | DONE) → sandbox.run
 
 每一步都写 `trace.jsonl`(在 work 目录旁边,沙箱内改不到)。
 
+## 在 Docker 里跑
+
+配额能不能用,取决于容器拿到的 cgroup 视图:
+
+```bash
+# 真配额(pids.max / memory.max 可写):cgroup 视图用宿主的那份
+docker run --rm --privileged --cgroupns=host -v "$PWD":/app -w /app \
+  alpine:latest sh -c 'apk add --no-cache bash procps libgcc; BIN=/app/target/release/conch bash /app/tests/edge.sh'
+
+# 默认的 --cgroupns=private 下控制器没被委派,只能降级到 rlimit,edge.sh 会把 pids 用例标跳过
+```
+
 ## 测试与 CI
 
 ```bash
