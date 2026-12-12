@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: fmt + clippy + test + smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all
+      - run: cargo build --release
+      - name: smoke (mock provider, 不需要 key)
+        run: ./tests/smoke.sh
+
+  sandbox:
+    name: sandbox edge cases
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release
+      - name: 报告 cgroup v2 可用性(决定 edge.sh 是否验证 pids.max)
+        run: |
+          if sudo mkdir -p /sys/fs/cgroup/conch-ci 2>/dev/null &&
+             echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/conch-ci/cgroup.subtree_control >/dev/null 2>&1; then
+            echo "cgroup v2 可写"
+          else
+            echo "::warning::cgroup v2 不可写,pids.max / OOM 用例会被跳过"
+          fi
+      - name: edge cases in real cgroup/namespace
+        run: sudo -E env "PATH=$PATH" BIN=./target/release/conch ./tests/edge.sh
