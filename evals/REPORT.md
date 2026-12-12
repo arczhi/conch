@@ -1,96 +1,84 @@
 # conch vs pi
 
 Model `deepseek-flash`, effort `medium`, same key, same repos, same tasks, one run per task.
-Two runs are kept below because they disagree on two tasks: the variance is part of the finding.
+The chat transcript is the same on both sides, so the numbers compare the runtimes, not the model.
 
-## Run `20261212-152809` - current protocol (per-turn batching, hard step budget 24)
+## Run `20261212-164800` - current runtime
 
 | task | lang | conch | steps | time | tokens | pi | steps | time | tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 01-rounding | python | ✅ | 19 | 53.6s | 87411 | ✅ | 10 | 14.8s | 162647 |
-| 02-discount-stacking | python | ✅ | 24 | 43.1s | 139667 | ✅ | 15 | 41.3s | 290471 |
-| 03-tax-base | python | ✅ | 17 | 23.2s | 61712 | ✅ | 12 | 30.9s | 283637 |
-| 04-reserve-atomicity | python | ✅ | 24 | 33.7s | 142149 | ✅ | 9 | 14.3s | 153540 |
-| 05-order-transitions | python | ✅ | 24 | 52.6s | 156395 | ✅ | 17 | 40.9s | 661992 |
-| 06-refund-quota | python | ✅ | 22 | 48.2s | 175265 | ✅ | 13 | 26.6s | 230722 |
-| 07-pagination | python | ✅ | 23 | 35.6s | 127847 | ✅ | 15 | 19.2s | 231832 |
-| 08-business-day | python | ✅ | 19 | 23.4s | 103892 | ✅ | 13 | 22.9s | 256307 |
-| 09-csv-export | python | ✅ | 22 | 24.1s | 78703 | ✅ | 10 | 9.0s | 136645 |
-| 10-csv-import-sku | python | ✅ | 24 | 91.6s | 270004 | ✅ | 10 | 14.6s | 152017 |
-| 11-go-rounding | go | ✅ | 22 | 36.8s | 114409 | ✅ | 11 | 14.6s | 160838 |
-| 12-node-tax | node | ✅ | 10 | 10.3s | 27627 | ✅ | 12 | 11.8s | 172815 |
-| 13-java-business-day | java | ❌ | 24 | 20.1s | 53265 | ✅ | 13 | 13.5s | 199119 |
-| 14-rust-ledger-sign | rust | ✅ | 12 | 14.9s | 35829 | ✅ | 6 | 22.4s | 76613 |
-| 15-c-barcode-checksum | c | ✅ | 15 | 17.9s | 45233 | ✅ | 8 | 27.1s | 109623 |
-| 16-cpp-stock-atomic | cpp | ❌ | 24 | 36.8s | 137885 | ✅ | 13 | 56.1s | 227150 |
+| 01-rounding | python | ✅ | 18 | 31.2s | 106402 | ✅ | 13 | 39.5s | 285255 |
+| 02-discount-stacking | python | ✅ | 22 | 34.2s | 148124 | ✅ | 12 | 30.8s | 306121 |
+| 03-tax-base | python | ✅ | 18 | 27.6s | 93788 | ✅ | 11 | 31.4s | 244840 |
+| 04-reserve-atomicity | python | ✅ | 16 | 34.0s | 101854 | ✅ | 9 | 11.4s | 143384 |
+| 05-order-transitions | python | ✅ | 24 | 44.1s | 170529 | ✅ | 38 | 74.9s | 1299376 |
+| 06-refund-quota | python | ✅ | 17 | 41.1s | 104802 | ✅ | 11 | 17.5s | 188275 |
+| 07-pagination | python | ✅ | 24 | 25.4s | 115891 | ✅ | 14 | 19.3s | 220467 |
+| 08-business-day | python | ✅ | 17 | 37.1s | 132856 | ✅ | 15 | 43.0s | 345861 |
+| 09-csv-export | python | ✅ | 10 | 13.5s | 43650 | ✅ | 8 | 9.3s | 104281 |
+| 10-csv-import-sku | python | ✅ | 12 | 17.6s | 56562 | ✅ | 8 | 11.4s | 122668 |
+| 11-go-rounding | go | ✅ | 9 | 15.3s | 26478 | ✅ | 12 | 35.2s | 197663 |
+| 12-node-tax | node | ✅ | 9 | 11.0s | 25006 | ✅ | 9 | 14.2s | 139776 |
+| 13-java-business-day | java | ✅ | 11 | 13.0s | 38979 | ✅ | 10 | 15.3s | 173797 |
+| 14-rust-ledger-sign | rust | ✅ | 23 | 36.2s | 108243 | ✅ | 9 | 27.4s | 122436 |
+| 15-c-barcode-checksum | c | ✅ | 23 | 37.2s | 136124 | ✅ | 8 | 25.0s | 110217 |
+| 16-cpp-stock-atomic | cpp | ❌ | 24 | 27.9s | 244142 | ✅ | 13 | 34.6s | 248134 |
 
-- **conch**: 14/16 fixed, 566s, 1,757,293 tokens, 20.3 steps on average, 35.4s per task
-- **pi**: 16/16 fixed, 380s, 3,505,968 tokens, 11.7 steps on average, 23.8s per task
+- **conch**: 15/16 fixed, 446s, 1,653,430 tokens, 17.3 steps on average, 27.9s per task
+- **pi**: 16/16 fixed, 440s, 4,252,551 tokens, 12.5 steps on average, 27.5s per task
 
-## Run `20261212-151745` - same code, earlier sample
+## Where this came from
 
-| metric | conch | pi | ratio |
-| --- | --- | --- | --- |
-| fixed | 16/16 | 16/16 | - |
-| total time | 594.1s | 419.0s | 1.42x slower |
-| total tokens | 1,783,236 | 3,701,819 | **2.08x cheaper** |
-| mean steps | 20.4 | 11.6 | 1.76x more |
-| tokens per task | 111,452 | 231,364 | 2.08x cheaper |
+Same 16 tasks, same model, four runtimes of conch. Every row is a full suite except the last two.
 
-13 and 16 passed here and both failed in the run above, at identical settings. Two samples are not
-enough to call either of them solved on the conch side; they are the two tasks where a single-tool
-loop has to reason about a JVM or a C++ build it cannot inspect cheaply.
+| runtime | fixed | steps | time | tokens | what changed |
+| --- | --- | --- | --- | --- | --- |
+| baseline | 16/16 | 30.9 | 798s | 4.31M | one block per turn, 3k observation, no budget |
+| + batch a step per turn, stated budget | 16/16 | 20.4 | 594s | 1.78M | multi-command blocks, `--max-steps` in the prompt |
+| + plan blocks, `[changed]`, 6k observation | 16/16 | 16.8 | 381s | 1.58M | run `20261212-161228` |
+| + second sample of the same runtime | 15/16 | 17.3 | 446s | 1.65M | run `20261212-164800` |
 
-## The budget sweep (conch only)
+Three things did the work: a turn now carries a whole step instead of one command, the step budget
+is stated up front so the model stops instead of auditing, and the observation cap went from 3k to
+6k characters so a 400-line file is read in one turn instead of three. Going further to 12k made
+single turns slower without buying steps back - the transcript is re-sent every call, so characters
+and seconds are the same currency here.
 
-`--max-steps` is written into the system prompt as a hard budget, and the model spends it. That
-makes the budget the strongest cost knob in the whole design:
+## The plan-block capability is in, but the model does not use it
+
+A reply may now contain several ```bash blocks; they run in order, the plan stops at the first
+failure, and all results come back in one observation. Across the last two full runs, 98% of turns
+still contained exactly one block. The reason is structural, not stylistic: the second block would
+have to be written before the first one's output is known, and most steps exist precisely to find
+out what the next step should be. It stays because it costs nothing and it makes a speculative
+"patch, then check" cycle safe - but it is not the lever.
+
+## What is left
+
+**Tokens: conch wins by 2.5x and it is structural.** pi re-sends a tool-shaped context every turn
+(~20k tokens per step); conch sends a compact transcript (~5k). This lead does not depend on tuning.
+
+**Wall clock: now a tie.** 446s vs 440s total, 27.9s vs 27.5s per task. conch spends more turns on
+shorter turns; pi spends fewer turns on longer ones.
+
+**Steps: pi still wins by 1.4x.** One bash tool means a read is a round trip. Batching, the budget
+and the wider observation took conch from 30.9 to 17.3 steps; what is left is the granularity
+itself, and the only knob that still moves it - a smaller budget - costs correctness first on the
+hardest tasks (see the sweep below).
+
+**Correctness: one task is genuinely harder for conch.** 16-cpp-stock-atomic is the only repeat
+failure across runs. It needs a `std::atomic` fix inside a small C++ service, and conch spends its
+turns on compiler/linker probing. 13-java was flaky in earlier runs and has been stable since the
+observation cap went up.
+
+## The budget sweep (conch only, earlier runtime)
 
 | budget | tasks | fixed | tokens per task | time per task |
 | --- | --- | --- | --- | --- |
 | 12 | the eight hardest python/cpp tasks | 6/8 | 41k | 27s |
 | 16 | 10, 16 | 1/2 | 62k | 27s |
 | 18 | 10, 16 | 1/2 | 80k | 32s |
-| 24 | all 16 | 14/16 - 16/16 | 110k | 35s |
-
-At 12 steps conch costs 41k tokens per task, roughly five times cheaper than pi, and it starts
-dropping hard tasks. At 24 it matches pi's correctness in one run and loses two tasks in another.
-
-## What the numbers say
-
-**Correctness is saturated for pi, not for conch.** pi fixes every task in every run. conch fixes
-every task in the good run and 14/16 in the bad one, so its weakness is concentrated on the JVM and
-C++ tasks, where it burns turns on toolchain probing (`javac` flags, `g++ -pthread`).
-
-**Token efficiency is conch's decisive win and it is structural.** pi re-sends a large, tool-shaped
-context every turn (~20k tokens per step); conch sends a compact transcript (~5k per step). Even at
-1.75x the steps, conch spends half the tokens. Nothing in this design is going to lose that lead.
-
-**Steps and wall clock are pi's win and it is also structural.** One bash tool means a read is a
-round trip, and a round trip is where both steps and seconds come from. Batching many commands into
-one block recovered part of it (mean 30.9 -> 20.4 steps) but cannot close a 2x gap that comes from
-tool granularity.
-
-**The model does not know when to stop.** On 9 of 16 tasks conch ends at the budget ceiling while
-the fix is already correct - it keeps re-running the repo's suite and auditing neighbouring
-services. Telling it "the budget is a ceiling, not a target, aim for 8 steps" changed nothing
-measurably, so this is not an instruction-following problem that a better sentence would fix.
-
-## Honest conclusion
-
-At equal correctness, conch wins tokens by ~2x and loses steps and wall clock by ~1.7x and ~1.4x.
-Winning all four at once is not reachable from here by prompt tuning: steps and seconds are
-dominated by tool granularity, and the only lever that cuts them - a smaller budget - costs
-correctness on the hardest tasks first.
-
-What would actually move it, in order of expected value:
-
-1. Let one turn carry a plan of several steps and stream their compact results back, so a
-   read-fix-verify triple costs one round trip instead of three. This is a runtime change, not a
-   prompt change, and it keeps the one-tool philosophy.
-2. Keep the machine-level summary of what changed (the `[changed]` diffstat already appended to
-   every observation removed a whole class of silent no-op `sed` turns).
-3. Derive a per-task budget from a cheap probe of repo size instead of one global ceiling.
+| 24 | all 16 | 15-16/16 | 104k | 28s |
 
 ## Reproducing
 

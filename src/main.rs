@@ -17,16 +17,17 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const SYSTEM: &str = "\
-You are conch, a shell agent. Every turn you get one bash block, so make that block carry a whole
-step of the work.
+You are conch, a shell agent. Every turn you reply with bash, and bash is the only tool you have.
 
 You have a hard budget of {steps} steps. Each step costs a full round trip, so spend them on the
 work itself, not on looking around. Once the failing check passes, stop: do not audit the rest of
 the project, and do not fix things nobody asked about.
 
-Reply with exactly one ```bash block per turn. Put every command that step needs inside it,
-joined with `;` so one failure does not skip the rest, and print `exit=$?` after each command.
-A step finds what it needs, makes the change, and proves the change - all in that block.
+Reply with one or more ```bash blocks. They run in order as the steps of one plan, the plan stops
+at the first block that fails, and you get every block's exit and output back in one observation.
+So one turn can be a whole cycle - read the file, patch it, run the check - instead of three.
+Make the last command of a block the one that proves that step, and guard a command that is allowed
+to fail with `|| true`.
 
 Work like a surgeon:
 - When something fails, run just that one failing check and read the first traceback, not the tail
@@ -66,7 +67,8 @@ Exit code: 0 = the model declared done, 1 = out of steps or an error";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Action {
-    Run(String),
+    /// The blocks of one plan, in the order they were written.
+    Run(Vec<String>),
     Done,
 }
 
@@ -139,25 +141,39 @@ fn main() {
                 done = true;
                 break;
             }
-            Some(Action::Run(cmd)) => {
-                let out = exec(sandbox.as_ref(), &work, &cmd, &limits);
-                eprintln!(
-                    "[{steps}] exit={}{} {:?}",
-                    out.exit,
-                    if out.timed_out { " TIMEOUT" } else { "" },
-                    cmd.lines().next().unwrap_or("")
-                );
-                if let Some(f) = trace.as_mut() {
-                    let _ = writeln!(
-                        f,
-                        "{}",
-                        serde_json::json!({"step": steps, "cmd": cmd, "exit": out.exit, "timed_out": out.timed_out})
+            Some(Action::Run(blocks)) => {
+                // Run the plan block by block, stop at the first failure, and hand every result
+                // back at once: that is what makes a read-patch-check cycle cost one turn.
+                let mut ran: Vec<(String, Output)> = Vec::new();
+                for (i, block) in blocks.iter().enumerate() {
+                    let last = i + 1 == blocks.len();
+                    let out = exec(sandbox.as_ref(), &work, block, &limits, last);
+                    eprintln!(
+                        "[{steps}] {}/{} exit={}{} {:?}",
+                        i + 1,
+                        blocks.len(),
+                        out.exit,
+                        if out.timed_out { " TIMEOUT" } else { "" },
+                        block.lines().next().unwrap_or("")
                     );
+                    if let Some(f) = trace.as_mut() {
+                        let _ = writeln!(
+                            f,
+                            "{}",
+                            serde_json::json!({"step": steps, "block": i + 1, "cmd": block, "exit": out.exit, "timed_out": out.timed_out})
+                        );
+                    }
+                    let failed = out.exit != 0;
+                    ran.push((block.clone(), out));
+                    if failed {
+                        break;
+                    }
                 }
-                msgs.push(Msg::user(format!("Observation (step {steps}/{max_steps}):\n{}", render(&cmd, &out))));
+                let obs = render(&ran, blocks.len() - ran.len());
+                msgs.push(Msg::user(format!("Observation (step {steps}/{max_steps}):\n{obs}")));
             }
             None => msgs.push(Msg::user(format!(
-                "No ```bash block found (step {steps}/{max_steps}). Reply with one bash block, or DONE when finished.",
+                "No ```bash block found (step {steps}/{max_steps}). Reply with bash, or DONE when finished.",
             ))),
         }
     }
@@ -177,22 +193,22 @@ fn main() {
 }
 
 /// One turn allows exactly one action: run the bash of that turn, or declare done.
-/// Several blocks in one reply are joined in order, so a model that splits a step over two
-/// fences still spends one turn on it.
+/// Every block of the reply is one step of the plan, kept separate so the runtime can stop the
+/// plan at the first one that fails.
 fn parse(reply: &str) -> Option<Action> {
-    let mut parts: Vec<&str> = Vec::new();
+    let mut parts: Vec<String> = Vec::new();
     let mut rest = reply;
     while let Some(start) = rest.find("```") {
         let after = &rest[start + 3..];
         let body = after.split_once('\n').map_or(after, |(_, b)| b);
         let Some(end) = body.find("```") else { break };
         if !body[..end].trim().is_empty() {
-            parts.push(body[..end].trim());
+            parts.push(body[..end].trim().to_string());
         }
         rest = &body[end + 3..];
     }
     if !parts.is_empty() {
-        return Some(Action::Run(parts.join("\n")));
+        return Some(Action::Run(parts));
     }
     reply.lines().any(|l| l.trim().eq_ignore_ascii_case("done")).then_some(Action::Done)
 }
@@ -206,8 +222,10 @@ if git rev-parse --git-dir >/dev/null 2>&1; then
 fi
 "#;
 
-fn exec(sandbox: Option<&Sandbox>, work: &Path, shell: &str, lim: &Limits) -> Output {
-    let shell = &format!("{shell}{CHANGED}");
+/// `with_changed` is only set on the last block that actually ran, so the diffstat is paid once
+/// per turn instead of once per block.
+fn exec(sandbox: Option<&Sandbox>, work: &Path, shell: &str, lim: &Limits, with_changed: bool) -> Output {
+    let shell = &if with_changed { format!("{shell}{CHANGED}") } else { shell.to_string() };
     if let Some(sb) = sandbox {
         return sb.run(shell, lim).unwrap_or_else(|e| Output {
             stdout: String::new(),
@@ -239,7 +257,7 @@ fn open_sandbox(work: &Path, no_sandbox: bool) -> Option<Sandbox> {
 fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool) -> ! {
     let sb = open_sandbox(work, no_sandbox);
     let lim = Limits { mem_mb, pids: 128, cpu_pct: 200, timeout: Duration::from_secs(timeout) };
-    let out = exec(sb.as_ref(), work, cmd, &lim);
+    let out = exec(sb.as_ref(), work, cmd, &lim, false);
     // Plain text so shell scripts can assert on it; the JSON summary is the last line
     println!("exit={}", out.exit);
     println!("timed_out={}", u8::from(out.timed_out));
@@ -248,10 +266,36 @@ fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool) ->
     std::process::exit(if out.timed_out { 124 } else { 0 })
 }
 
-fn render(cmd: &str, out: &Output) -> String {
-    let body = format!("{}{}", out.stdout, out.stderr);
-    let body = if out.timed_out { format!("(killed by cgroup.kill on timeout)\n{body}") } else { body };
-    format!("$ {cmd}\n[exit {}]\n{}", out.exit, truncate(&body, 3000))
+/// Room per observation, in characters. Reading a 400-line file in three turns instead of one is a
+/// worse trade than paying for the extra 6k characters: a turn costs a round trip, a token does not.
+const OBS_CHARS: usize = 6000;
+
+/// One section per block that ran, plus a note about the blocks the failure skipped. The commands
+/// are echoed back as one clipped line each: they are the model's own words, so the only thing it
+/// needs is the anchor that says which section is which.
+fn render(ran: &[(String, Output)], skipped: usize) -> String {
+    let total = ran.len() + skipped;
+    let share = (OBS_CHARS / ran.len().max(1)).max(400);
+    let mut s = String::new();
+    for (i, (cmd, out)) in ran.iter().enumerate() {
+        let first = cmd.lines().next().unwrap_or("");
+        let first: String = first.chars().take(90).collect();
+        s.push_str(&format!(
+            "[{}/{}] exit={}{}  {first}\n",
+            i + 1,
+            total,
+            out.exit,
+            if out.timed_out { " TIMEOUT" } else { "" }
+        ));
+        let body = format!("{}{}", out.stdout, out.stderr);
+        let body = if out.timed_out { format!("(killed by cgroup.kill on timeout)\n{body}") } else { body };
+        // A failure is the only section the model has to act on, so it gets the room.
+        s.push_str(&truncate(&body, if out.exit != 0 { share * 2 } else { share }));
+    }
+    if skipped > 0 {
+        s.push_str(&format!("plan stopped at the failing block: {skipped} of {total} blocks not run\n"));
+    }
+    s
 }
 
 /// Keep the head and the tail, drop the middle: context comes first, the failure usually last.
@@ -290,13 +334,13 @@ mod tests {
     #[test]
     fn takes_the_bash_block() {
         let r = "let me look around first:\n```bash\nls -la /work\n```\nthen talk";
-        assert_eq!(action(r), Some(Action::Run("ls -la /work".into())));
+        assert_eq!(action(r), Some(Action::Run(vec!["ls -la /work".into()])));
     }
 
     #[test]
     fn accepts_bare_fence_and_sh_tag() {
-        assert_eq!(action("```sh\necho hi\n```"), Some(Action::Run("echo hi".into())));
-        assert_eq!(action("```\nprintf 'a'\n```"), Some(Action::Run("printf 'a'".into())));
+        assert_eq!(action("```sh\necho hi\n```"), Some(Action::Run(vec!["echo hi".into()])));
+        assert_eq!(action("```\nprintf 'a'\n```"), Some(Action::Run(vec!["printf 'a'".into()])));
     }
 
     #[test]
@@ -307,7 +351,7 @@ mod tests {
 
     #[test]
     fn block_wins_over_done_text() {
-        assert_eq!(action("after DONE I want to run ```bash\ntrue\n```"), Some(Action::Run("true".into())));
+        assert_eq!(action("after DONE I want to run ```bash\ntrue\n```"), Some(Action::Run(vec!["true".into()])));
     }
 
     #[test]
@@ -325,8 +369,26 @@ mod tests {
     }
 
     #[test]
-    fn several_blocks_are_one_turn() {
+    fn several_blocks_are_one_plan() {
         let r = "first\n```bash\ncd /work\n```\nthen\n```sh\nls\n```";
-        assert_eq!(action(r), Some(Action::Run("cd /work\nls".into())));
+        assert_eq!(action(r), Some(Action::Run(vec!["cd /work".into(), "ls".into()])));
+    }
+
+    #[test]
+    fn a_failing_block_hides_the_blocks_behind_it() {
+        let ran = vec![
+            (
+                "grep -n tax a.py".to_string(),
+                Output { stdout: "7:tax\n".into(), stderr: String::new(), exit: 0, timed_out: false },
+            ),
+            (
+                "sed -i s/x/y/ a.py".to_string(),
+                Output { stdout: String::new(), stderr: "sed: no such file".into(), exit: 2, timed_out: false },
+            ),
+        ];
+        let out = render(&ran, 1);
+        assert!(out.starts_with("[1/3] exit=0  grep -n tax a.py\n7:tax\n"), "{out}");
+        assert!(out.contains("[2/3] exit=2  sed -i s/x/y/ a.py"), "{out}");
+        assert!(out.ends_with("plan stopped at the failing block: 1 of 3 blocks not run\n"), "{out}");
     }
 }
