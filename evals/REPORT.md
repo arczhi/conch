@@ -1,3 +1,20 @@
+# No step cap, both sides (20261213-001910 / -002112 / -002247)
+
+`CONCH_STEPS` unset: conch gets no step budget at all, exactly like pi. Three rounds, 16 tasks each.
+
+| round | conch steps | conch s | conch tokens | fixed | pi steps | pi s | pi tokens | fixed |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 20261213-001910 | 148 | 275.8 | 0.99M | 16/16 | 194 | 406.3 | 3.81M | 16/16 |
+| 20261213-002112 | 141 | 215.3 | 0.81M | 16/16 | 192 | 342.8 | 3.98M | 16/16 |
+| 20261213-002247 | 140 | 238.3 | 0.95M | 16/16 | 170 | 294.3 | 3.35M | 16/16 |
+| **median** | **141** | **238** | **0.95M** | **48/48** | **192** | **343** | **3.81M** | **48/48** |
+
+Steps −27%, wall clock −31%, tokens −75%, correctness tied at the ceiling (16/16 per side, every
+round). The three features that buy this are the ones in "What moved the numbers" below: the cold
+start, one reply carrying several blocks that run as a plan, and the runtime stopping the run when
+the check it saw red at step 0 goes green. No per-task rule, no task-specific hint, no cap that a
+task is allowed to hit.
+
 # Same budget on both sides (20261213-000103 / -000309)
 
 `CONCH_STEPS=50`, which no task came close to using (the worst was 20), so the budget is a runaway
@@ -210,6 +227,7 @@ observation cap went up.
 
 ```
 make eval-check                                    # 16/16 tasks must be usable
-DEEPSEEK_API_KEY=... CONCH_STEPS=24 make eval
+DEEPSEEK_API_KEY=... make eval                        # no cap, the same deal pi gets
+DEEPSEEK_API_KEY=... CONCH_STEPS=24 make eval          # or a hard budget for both-ways comparison
 python3 evals/tools/report.py --run <stamp> --out evals/REPORT.md
 ```

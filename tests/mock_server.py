@@ -16,7 +16,7 @@ class Handler(BaseHTTPRequestHandler):
         global calls
         self.rfile.read(int(self.headers.get("Content-Length", 0)))
         body = {
-            "choices": [{"message": {"role": "assistant", "content": REPLIES[min(calls, 1)]}}],
+            "choices": [{"message": {"role": "assistant", "content": REPLIES[calls % 2]}}],
             "usage": {"total_tokens": 42},
         }
         calls += 1

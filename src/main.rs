@@ -21,9 +21,9 @@ use std::time::{Duration, Instant};
 const SYSTEM: &str = "\
 You are conch, a shell agent. Every turn you reply with bash, and bash is the only tool you have.
 
-You have a hard budget of {steps} steps. Each step costs a full round trip, so spend them on the
-work itself, not on looking around. Once the failing check passes, stop: do not audit the rest of
-the project, and do not fix things nobody asked about.
+{budget}Each step costs a full round trip and real tokens, so spend them on the work itself, not on
+looking around. Once the failing check passes, stop: do not audit the rest of the project, and do
+not fix things nobody asked about.
 
 Reply with one or more ```bash blocks. They run in order as the steps of one plan, the plan stops
 at the first block that fails, and you get every block's exit and output back in one observation.
@@ -48,8 +48,10 @@ Work like a surgeon:
 When the work is finished and proven, reply with the single line: DONE
 
 Environment:
-- /work is the only writable directory. The rest of the filesystem is read-only.
-- There is no network. Each block runs in a fresh process; only files under /work survive.
+- Your shell starts in the work directory (`$CONCH_WORK`, which is `.`). It and /tmp are the only
+  writable places; the rest of the filesystem is read-only.
+- There is no network. Each block runs in a fresh process; only files in the work directory and
+  /tmp survive, so `cd` does not carry over: prefix a block with `cd \"$CONCH_WORK\" &&` if it needs to.
 - Observations are cut at 6k characters; a failure gets 12k and lists its key lines first.
 - Read line ranges for big files, but one range per file per turn, not four turns of it.";
 
@@ -66,7 +68,7 @@ Options
   --base-url <url>   any OpenAI-compatible endpoint (self-hosted vllm, one-api, ...)
   --key <sk-...>     defaults to $DEEPSEEK_API_KEY and friends
   --work <dir>       host dir mounted as /work in the sandbox, default ./work
-  --max-steps <n>    default 20
+  --max-steps <n>    default 0 = no cap; a positive number is a hard budget
   --timeout <secs>   per-command timeout, default 120
   --mem <MB>         memory cap, default 512
   --reply-tokens <n> cap on one reply, default 8192
@@ -95,7 +97,8 @@ fn main() {
     }
 
     let work = PathBuf::from(get(&argv, "--work").unwrap_or_else(|| "./work".into()));
-    let max_steps: usize = num(&argv, "--max-steps", 20);
+    // 0 means no cap: the same deal pi gets. Anything positive is a hard budget.
+    let max_steps: usize = num(&argv, "--max-steps", 0);
     let mem_mb: u64 = num(&argv, "--mem", 512);
     let timeout: u64 = num(&argv, "--timeout", 120);
     let no_sandbox = argv.iter().any(|a| a == "--no-sandbox");
@@ -108,10 +111,11 @@ fn main() {
         probe(&work, &cmd, mem_mb, timeout, no_sandbox);
     }
 
+    // No --task and no --file is not an error any more: it opens the prompt.
     let task = match (get(&argv, "--task"), get(&argv, "--file")) {
-        (Some(t), _) => t,
-        (None, Some(f)) => std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("cannot read {f}: {e}"))),
-        _ => die("need --task or --file"),
+        (Some(t), _) => Some(t),
+        (None, Some(f)) => Some(std::fs::read_to_string(&f).unwrap_or_else(|e| die(&format!("cannot read {f}: {e}")))),
+        _ => None,
     };
 
     let llm = Llm::new(
@@ -128,127 +132,30 @@ fn main() {
     let trace_path = work.parent().unwrap_or(Path::new(".")).join("trace.jsonl");
     let mut trace = OpenOptions::new().create(true).append(true).open(&trace_path).ok();
 
-    let started = Instant::now();
-    let (mut steps, mut tokens, mut done) = (0usize, 0u64, false);
-    let system = SYSTEM.replace("{steps}", &max_steps.to_string());
-    // Two cheap probes before the first turn, so turn one is the failing check and not the fourth
-    // look around the repo: the file list, and where every definition lives.
-    let files = exec(sandbox.as_ref(), &work, "find . -type f -not -path './.git/*' | sort | head -60", &limits, true);
-    let map = exec(
-        sandbox.as_ref(),
-        &work,
-        "grep -rnE '^[[:space:]]*(pub )?(def|class|fn|func|function|struct|enum|trait|impl|interface|export|public|private|protected) ' . 2>/dev/null | head -80",
-        &limits,
-        true,
-    );
-    // And the repo's own check, run once: which command this project uses is otherwise the first
-    // two turns, and its failure is the whole point of the task.
-    let (precheck, out, red) = match check(&sandbox, &work, &limits) {
-        Some((c, o)) => {
-            let red = o.exit != 0;
-            (c, format!("{}{}", o.stdout, o.stderr), red)
-        }
-        None => (String::from("(none detected)"), String::new(), false),
+    // 0 means no cap: the same deal pi gets. Anything positive is a hard budget.
+    let budget = if max_steps == 0 { String::new() } else { format!("You have a hard budget of {max_steps} steps. ") };
+    let system = SYSTEM.replace("{budget}", &budget);
+
+    // One task on the command line, or a prompt when there is none: the same runtime either way.
+    let mut agent = Agent {
+        llm: &llm,
+        sandbox: &sandbox,
+        work: &work,
+        limits: &limits,
+        system: &system,
+        max_steps,
+        trace: &mut trace,
+        msgs: Vec::new(),
+        cold_sent: false,
+        echo: false,
     };
-    let cold = format!(
-        "[tree]\n{}\n[map]\n{}\n[check] {precheck}\n{}\n[task]\n{}",
-        truncate(&format!("{}{}", files.stdout, files.stderr), 1200),
-        truncate(&format!("{}{}", map.stdout, map.stderr), 2000),
-        truncate(&out, 2500),
-        task
-    );
-    let mut msgs = vec![Msg::user(cold)];
-    let mut seen: HashMap<u64, usize> = HashMap::new();
+    let Some(first) = task else {
+        repl(&mut agent);
+        return;
+    };
 
-    while steps < max_steps {
-        steps += 1;
-        let (reply, t) = match llm.complete(&system, &msgs) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("model call failed: {e}");
-                break;
-            }
-        };
-        tokens += t;
-        msgs.push(Msg::assistant(reply.clone()));
-
-        match parse(&reply) {
-            Some(Action::Done) => {
-                done = true;
-                break;
-            }
-            Some(Action::Run(blocks)) => {
-                // Run the plan block by block, stop at the first failure, and hand every result
-                // back at once: that is what makes a read-patch-check cycle cost one turn.
-                let mut ran: Vec<(String, Output)> = Vec::new();
-                for (i, block) in blocks.iter().enumerate() {
-                    let last = i + 1 == blocks.len();
-                    let out = exec(sandbox.as_ref(), &work, block, &limits, last);
-                    eprintln!(
-                        "[{steps}] {}/{} exit={}{} {:?}",
-                        i + 1,
-                        blocks.len(),
-                        out.exit,
-                        if out.timed_out { " TIMEOUT" } else { "" },
-                        block.lines().next().unwrap_or("")
-                    );
-                    if let Some(f) = trace.as_mut() {
-                        let _ = writeln!(
-                            f,
-                            "{}",
-                            serde_json::json!({"step": steps, "block": i + 1, "cmd": block, "exit": out.exit, "timed_out": out.timed_out})
-                        );
-                    }
-                    let failed = out.exit != 0;
-                    ran.push((block.clone(), out));
-                    if failed {
-                        break;
-                    }
-                }
-                let mut obs = render(&ran, blocks.len() - ran.len(), &work);
-                // An edit without a check leaves the model a turn of doubt. The runtime runs the
-                // project's check itself whenever the plan changed a file, so the next reply can
-                // start from the result instead of asking for it.
-                // Only a check that was failing at the start can go green, and that is the same
-                // signal the model would use to stop: run it, and end the run when it passes.
-                if red && ran.len() == blocks.len() && ran.iter().any(|(c, o)| o.exit == 0 && looks_like_edit(c)) {
-                    let again = check(&sandbox, &work, &limits);
-                    if let Some((cmd, out)) = again {
-                        let body = format!("{}{}", out.stdout, out.stderr);
-                        if out.exit == 0 {
-                            eprintln!("[check] {cmd} is green: done");
-                            done = true;
-                            break;
-                        }
-                        obs.push_str(&format!("\n[check] {cmd}\n{}\n", truncate(&body, 1500)));
-                    }
-                }
-                if ran.len() == blocks.len() {
-                    if let Some((cmd, out)) = ran.last() {
-                        // An edit that ran but changed nothing reads like success. Say it out loud,
-                        // or the model spends two turns verifying a change nobody made.
-                        if out.exit == 0 && looks_like_edit(cmd) && obs.contains("[changed]\nnothing") {
-                            obs.push_str("\nno file changed: that edit did not apply (wrong pattern or path?)\n");
-                        }
-                    }
-                }
-                // The same observation twice means the last command taught nothing: say so in eight
-                // words instead of paying for the same six thousand characters again.
-                let h = hash(&obs);
-                let obs = match seen.insert(h, steps) {
-                    Some(prev) => {
-                        format!("(step {steps} is byte-identical to step {prev}: nothing new. Change the command.)")
-                    }
-                    None => obs,
-                };
-                msgs.push(Msg::user(format!("Observation (step {steps}/{max_steps}):\n{obs}")));
-            }
-            None => msgs.push(Msg::user(format!(
-                "No ```bash block found (step {steps}/{max_steps}). Reply with bash, or DONE when finished.",
-            ))),
-        }
-    }
-
+    let started = Instant::now();
+    let (done, steps, tokens) = agent.drive(&first);
     println!(
         "{}",
         serde_json::json!({
@@ -261,6 +168,200 @@ fn main() {
         })
     );
     std::process::exit(if done { 0 } else { 1 });
+}
+
+/// One conversation with one work directory. `drive` runs a task to DONE or to the step cap; the
+/// interactive loop calls it again on the same history, so a follow-up ("now add a test") still
+/// knows what was said before.
+struct Agent<'a> {
+    llm: &'a Llm,
+    sandbox: &'a Option<Sandbox>,
+    work: &'a Path,
+    limits: &'a Limits,
+    system: &'a str,
+    max_steps: usize,
+    trace: &'a mut Option<std::fs::File>,
+    msgs: Vec<Msg>,
+    cold_sent: bool,
+    echo: bool,
+}
+
+impl Agent<'_> {
+    /// What the model cannot learn for a turn but would like to know: the files, where every
+    /// definition lives, and what the project's own check says right now.
+    fn cold(&self, task: &str) -> String {
+        let files = exec(
+            self.sandbox.as_ref(),
+            self.work,
+            "find . -type f -not -path './.git/*' | sort | head -60",
+            self.limits,
+            true,
+        );
+        let map = exec(
+            self.sandbox.as_ref(),
+            self.work,
+            "grep -rnE '^[[:space:]]*(pub )?(def|class|fn|func|function|struct|enum|trait|impl|interface|export|public|private|protected) ' . 2>/dev/null | head -80",
+            self.limits,
+            true,
+        );
+        let (precheck, out) = match check(self.sandbox, self.work, self.limits) {
+            Some((c, o)) => (c, format!("{}{}", o.stdout, o.stderr)),
+            None => (String::from("(none detected)"), String::new()),
+        };
+        format!(
+            "[tree]\n{}\n[map]\n{}\n[check] {precheck}\n{}\n[task]\n{task}",
+            truncate(&format!("{}{}", files.stdout, files.stderr), 1200),
+            truncate(&format!("{}{}", map.stdout, map.stderr), 2000),
+            truncate(&out, 2500),
+        )
+    }
+
+    /// Returns done, steps, tokens for this task.
+    fn drive(&mut self, task: &str) -> (bool, usize, u64) {
+        let msg = if self.cold_sent { format!("[task]\n{task}") } else { self.cold(task) };
+        self.cold_sent = true;
+        self.msgs.push(Msg::user(msg));
+        // A check that is red now is the only one that can go green later, and that is the signal
+        // the model itself would stop on.
+        let red = check_cmd(self.work).and_then(|c| {
+            let o = exec(self.sandbox.as_ref(), self.work, &c, self.limits, false);
+            (o.exit != 0).then_some(c)
+        });
+        let (mut steps, mut tokens, mut done) = (0usize, 0u64, false);
+        let mut seen: HashMap<u64, usize> = HashMap::new();
+
+        while self.max_steps == 0 || steps < self.max_steps {
+            steps += 1;
+            let (reply, t) = match self.llm.complete(self.system, &self.msgs) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("model call failed: {e}");
+                    break;
+                }
+            };
+            tokens += t;
+            self.msgs.push(Msg::assistant(reply.clone()));
+
+            match parse(&reply) {
+                Some(Action::Done) => {
+                    done = true;
+                    break;
+                }
+                Some(Action::Run(blocks)) => {
+                    // Run the plan block by block, stop at the first failure, and hand every result
+                    // back at once: that is what makes a read-patch-check cycle cost one turn.
+                    let mut ran: Vec<(String, Output)> = Vec::new();
+                    for (i, block) in blocks.iter().enumerate() {
+                        let last = i + 1 == blocks.len();
+                        let out = exec(self.sandbox.as_ref(), self.work, block, self.limits, last);
+                        eprintln!(
+                            "[{steps}] {}/{} exit={}{} {:?}",
+                            i + 1,
+                            blocks.len(),
+                            out.exit,
+                            if out.timed_out { " TIMEOUT" } else { "" },
+                            block.lines().next().unwrap_or("")
+                        );
+                        if self.echo {
+                            println!("$ {}", block.lines().next().unwrap_or(""));
+                            let body = format!("{}{}", out.stdout, out.stderr);
+                            if !body.trim().is_empty() {
+                                println!("{}", truncate(&body, 1500).trim_end());
+                            }
+                        }
+                        if let Some(f) = self.trace.as_mut() {
+                            let _ = writeln!(
+                                f,
+                                "{}",
+                                serde_json::json!({"step": steps, "block": i + 1, "cmd": block, "exit": out.exit, "timed_out": out.timed_out})
+                            );
+                        }
+                        let failed = out.exit != 0;
+                        ran.push((block.clone(), out));
+                        if failed {
+                            break;
+                        }
+                    }
+                    let mut obs = render(&ran, blocks.len() - ran.len(), self.work);
+                    // After an edit the runtime re-runs the check that was red at the start, and
+                    // ends the run when it goes green: the same signal the model would stop on.
+                    if red.is_some()
+                        && ran.len() == blocks.len()
+                        && ran.iter().any(|(c, o)| o.exit == 0 && looks_like_edit(c))
+                    {
+                        if let Some((cmd, out)) = check(self.sandbox, self.work, self.limits) {
+                            let body = format!("{}{}", out.stdout, out.stderr);
+                            if out.exit == 0 {
+                                eprintln!("[check] {cmd} is green: done");
+                                done = true;
+                                break;
+                            }
+                            obs.push_str(&format!("\n[check] {cmd}\n{}\n", truncate(&body, 1500)));
+                        }
+                    }
+                    if ran.len() == blocks.len() {
+                        if let Some((cmd, out)) = ran.last() {
+                            // An edit that ran but changed nothing reads like success. Say it out
+                            // loud, or the model spends two turns verifying a change nobody made.
+                            if out.exit == 0 && looks_like_edit(cmd) && obs.contains("[changed]\nnothing") {
+                                obs.push_str("\nno file changed: that edit did not apply (wrong pattern or path?)\n");
+                            }
+                        }
+                    }
+                    // The same observation twice means the last command taught nothing: say so in
+                    // eight words instead of paying for the same six thousand characters again.
+                    let h = hash(&obs);
+                    let obs = match seen.insert(h, steps) {
+                        Some(prev) => {
+                            format!("(step {steps} is byte-identical to step {prev}: nothing new. Change the command.)")
+                        }
+                        None => obs,
+                    };
+                    let cap = self.max_steps;
+                    let head = if cap == 0 { format!("step {steps}") } else { format!("step {steps}/{cap}") };
+                    self.msgs.push(Msg::user(format!("Observation ({head}):\n{obs}")));
+                }
+                None => self.msgs.push(Msg::user(format!(
+                    "No ```bash block found (step {steps}). Reply with bash, or DONE when finished.",
+                ))),
+            }
+        }
+        (done, steps, tokens)
+    }
+}
+
+/// Interactive mode: a line in, a plan out, on one work directory.
+fn repl(agent: &mut Agent) {
+    use std::io::{BufRead, Write};
+    agent.echo = true;
+    println!("conch · {} · {}", agent.llm.model, agent.work.display());
+    println!("a task per line; /exit to leave");
+    let mut stdin = std::io::stdin().lock();
+    loop {
+        print!("› ");
+        let _ = std::io::stdout().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            println!();
+            return;
+        }
+        let task = line.trim();
+        if task.is_empty() {
+            continue;
+        }
+        if matches!(task, "/exit" | "/quit" | "exit" | "quit") {
+            return;
+        }
+        let (done, steps, tokens) = agent.drive(task);
+        println!(
+            "{}",
+            if done {
+                format!("done · {steps} steps · {tokens} tokens")
+            } else {
+                format!("stopped · {steps} steps · {tokens} tokens")
+            }
+        );
+    }
 }
 
 /// One turn allows exactly one action: run the bash of that turn, or declare done.

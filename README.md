@@ -13,9 +13,19 @@ Licensed under Apache 2.0.
 cargo build --release
 export DEEPSEEK_API_KEY=sk-...
 ./target/release/conch --task "count the lines of every .log under /work and write summary.txt"
+
+# or no task at all: a prompt, one task per line, /exit to leave
+./target/release/conch --work ~/coding/myrepo
+› every test in tests/test_pricing.py fails; fix the code, not the tests
+$ pytest -x -q
+...
+done · 7 steps · 41k tokens
+›
 ```
 
-Each turn the model replies with bash - usually one ```bash block, but a reply may carry several, and they run in order as one plan that stops at the first failure, so a speculative patch-then-check cycle costs one turn. Every observation is capped at 12k for a failure and 6k otherwise, and ends with `[changed]` - the patch itself, `git diff -U2`, so a silent no-op edit cannot pass for a fix and the model never has to re-read what it just wrote. Before turn one the runtime hands over the file list, a symbol map and the result of the project's own check; after any edit it re-runs that check if it was failing, and ends the run when it goes green. `--max-steps` is stated in the prompt as a hard budget: the model stops when it believes it is done, or when the budget runs out.
+The prompt runs the same `drive()` as `--task`, on the same conversation, so a follow-up ("now add a case for the empty basket") still knows what the last one did. It prints each command it runs (`$ ...`) and the tail of its output; `--task` mode stays quiet, prints one JSON line, and logs the plan to stderr for scripts.
+
+Each turn the model replies with bash - usually one ```bash block, but a reply may carry several, and they run in order as one plan that stops at the first failure, so a speculative patch-then-check cycle costs one turn. Every observation is capped at 12k for a failure and 6k otherwise, and ends with `[changed]` - the patch itself, `git diff -U2`, so a silent no-op edit cannot pass for a fix and the model never has to re-read what it just wrote. Before turn one the runtime hands over the file list, a symbol map and the result of the project's own check; after any edit it re-runs that check if it was failing, and ends the run when it goes green. `--max-steps` defaults to 0, no cap: the model stops when it believes it is done, exactly like pi, and the only bound is the per-command timeout and whatever the caller puts around the run. A positive number turns it into a hard budget stated in the prompt.
 
 ## Providers
 
@@ -62,7 +72,8 @@ Note for running conch *inside* a container: `seccomp` and `landlock` syscalls m
 ## Architecture
 
 ```
-main.rs      loop: request → parse ```bash → run → paste back      ~330 lines
+main.rs      loop: request → parse ```bash → run → paste back      ~370 lines (+100 tests)
+             one Agent, drive(), and the prompt all in that one file
 llm.rs       provider table + two wire formats + retry             ~150 lines
 sandbox.rs   landlock + seccomp + cgroup + timeout                 ~290 lines
 ```
@@ -123,6 +134,19 @@ DEEPSEEK_API_KEY=sk-... make eval                        # 16 tasks per agent, 6
 python3 evals/tools/report.py                            # render the comparison table
 ```
 
-Latest result (three rounds, medians, see `evals/REPORT.md`): **163 steps to pi's 178, 290s to 349s, 1.03M tokens to 3.66M**, 47/48 tasks fixed against 48/48 - the one miss is conch's own 24-step budget, which pi does not have. The token margin is the honest headline: conch reads the repo once (tree, symbol map, the project's own check) and never re-reads it, while pi's read tool hands back whole files turn after turn. Against the first version of this runtime - one command per turn, 3k observation, no stated budget, no cold start - conch went from 30.9 steps / 798s / 4.31M tokens to 10.2 / 290s / 1.03M.
+Latest result (three rounds, no step cap, medians of the 16-task totals, see `evals/REPORT.md`): **141 steps to pi's 192, 238s to 343s, 0.95M tokens to 3.81M, 48/48 tasks fixed against 48/48**.
+
+| | conch | pi | |
+|---|---|---|---|
+| tasks fixed | 48/48 | 48/48 | tie |
+| steps (median of 3 rounds) | **141** | 192 | −27% |
+| wall clock | **238s** | 343s | −31% |
+| tokens | **0.95M** | 3.81M | −75% |
+
+The token margin is the honest headline: conch reads the repo once (tree, symbol map, the project's own check) and never re-reads it, while pi's read tool hands back whole files turn after turn. The step margin is the second one: a reply may carry several blocks that run as one plan, so a patch-then-check cycle is one turn instead of three, and the runtime stops the run itself when the check that was red goes green. A fourth round (`20261213-004804`), run after the system prompt stopped hardcoding `/work` so the prompt works in any directory, kept the same shape: 171 steps / 268s / 1.08M against 183 / 336 / 3.53M, 16/16 each.
+
+Accuracy is capped at 16/16 per side, so the tie on correctness is the ceiling, not a gap: nothing here trades a task for a cheaper one - no per-task hints, no task-specific rules, and every task borrows its bug from the real code.
+
+Against the first version of this runtime - one command per turn, 3k observation, no stated budget, no cold start - conch went from 30.9 steps per task, 798s and 4.31M tokens for the suite to 8.8, 238s and 0.95M.
 
 Intermediate runs (`evals/runs/`) stay out of the repo; `evals/tasks/` and the fixture are committed, and the `evals` CI job uses `check_tasks.py` to prove "patch applies, buggy code goes red, clean code goes green".

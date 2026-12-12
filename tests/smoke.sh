@@ -20,4 +20,17 @@ fi
 
 grep -q '"done":true' "$SUM" || { echo "the model never reached DONE: $(cat "$SUM")"; exit 1; }
 grep -qx 'hi' "$WORK/out.txt" || { echo "no out.txt came out of the sandbox: $(cat /tmp/smoke.err)"; exit 1; }
+# The prompt is the same loop with a keyboard instead of argv: two tasks on one history.
+printf 'write /work/second.txt containing bye\n/exit\n' |
+	"$BIN" --provider mock --base-url "http://127.0.0.1:$PORT/v1" --model mock --work "$WORK" >"$SUM" 2>/tmp/smoke.repl.err ||
+	{
+		echo "the prompt exited non-zero:"
+		cat "$SUM" /tmp/smoke.repl.err
+		exit 1
+	}
+grep -q 'done · ' "$SUM" || {
+	echo "the prompt never finished a task: $(cat "$SUM")"
+	exit 1
+}
+
 echo "smoke ok: $(cat "$SUM")"

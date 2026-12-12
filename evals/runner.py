@@ -36,7 +36,7 @@ MODEL = os.environ.get("EVAL_MODEL", "deepseek-flash")
 EFFORT = os.environ.get("EVAL_EFFORT", "medium")
 CONCH_BIN = os.environ.get("CONCH_BIN", "target-arm64/release/conch")
 CONCH_IMAGE = os.environ.get("CONCH_IMAGE", "conch-eval:latest")
-CONCH_STEPS = os.environ.get("CONCH_STEPS", "50")
+CONCH_STEPS = os.environ.get("CONCH_STEPS", "0")  # 0 = no cap, the same deal pi gets
 
 # the host needs to find these toolchains (Homebrew's openjdk is not on the default PATH)
 EXTRA_PATH = ["/opt/homebrew/opt/openjdk/bin", "/usr/local/go/bin", os.path.expanduser("~/.cargo/bin")]
