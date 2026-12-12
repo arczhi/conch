@@ -1,3 +1,19 @@
+# Same budget on both sides (20261213-000103 / -000309)
+
+`CONCH_STEPS=50`, which no task came close to using (the worst was 20), so the budget is a runaway
+guard and nothing else. pi never had one. Two rounds:
+
+| | conch | pi |
+| --- | --- | --- |
+| tasks fixed | 32/32 | 32/32 |
+| steps per round | 179, 156 | 181, 178 |
+| wall clock per round | 313s, 275s | 382s, 320s |
+| tokens per round | 1.16M, 1.10M | 3.49M, 3.35M |
+
+Medians: **167.5 steps vs 179.5 (−7%), 294s vs 351s (−16%), 1.13M vs 3.42M (−3.0x)**, correctness
+tied at 16/16 in both rounds. The 24-step table above still shows one failure because that budget
+was conch's alone; with a non-binding budget the gap disappears, which is the more honest headline.
+
 # conch vs pi (three rounds, 20261212-225146 / -225346 / -225533)
 
 Model `deepseek-flash`, effort `medium`, same key, same repo, same 16 tasks, `CONCH_STEPS=24`.
