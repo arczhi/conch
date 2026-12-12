@@ -66,6 +66,23 @@ conch --base-url https://your-gateway/v1 --key sk-xxx --model qwen3 --task "..."
 
 Keys come from the environment (`DEEPSEEK_API_KEY` and friends) and **never enter the sandbox**: the child starts with `env_clear()`.
 
+## Install on macOS
+
+Landlock and seccomp are Linux, so the binary is Linux and the Mac gets a launcher:
+
+```bash
+make install-macos      # builds in docker, installs ~/.local/bin/conch
+export DEEPSEEK_API_KEY=sk-...
+cd ~/coding/myrepo && conch
+```
+
+`scripts/conch-macos` copies the current directory into the container, runs there, and copies
+whatever changed back. Two things to know: it copies the tree each run, so a repo with a large
+`node_modules` is slow to start, and a file the agent *deleted* stays on the host - copying back
+adds and overwrites, it never removes. A bind mount would be faster and is not an option: Docker
+Desktop's virtiofs accepts Landlock rules and then ignores them, so conch would refuse the dir
+outright (see below).
+
 ## What the sandbox does
 
 One turn = one policy installed in a forked child. No namespaces, no root, no image.

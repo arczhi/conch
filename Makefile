@@ -1,6 +1,6 @@
 BIN := target/release/conch
 
-.PHONY: ci fmt lint test build edge smoke tasks eval-check eval clean
+.PHONY: ci fmt lint test build edge smoke tasks eval-check eval clean install-macos
 
 # exactly what CI runs, in one command
 ci: fmt lint test build smoke edge
@@ -37,6 +37,10 @@ eval-check: tasks
 # run both agents head to head; needs DEEPSEEK_API_KEY
 eval:
 	python3 evals/runner.py --agent both --tasks all --jobs 6
+
+# macOS: build the Linux binary in docker and put a `conch` launcher on PATH
+install-macos:
+	./scripts/install-macos
 
 clean:
 	cargo clean
