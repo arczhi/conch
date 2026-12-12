@@ -31,6 +31,9 @@ pub struct Llm {
     key: String,
     /// off/minimal/low/medium/high/max; both sides must match for a fair comparison
     effort: Option<String>,
+    /// one shared agent so TLS and TCP stay warm across turns
+    agent: ureq::Agent,
+    reply_tokens: u64,
 }
 
 /// (name, base_url, flavor, default model, env var holding the key)
@@ -77,11 +80,25 @@ impl Llm {
         if key.is_empty() && !base.starts_with("http://") {
             return Err(format!("missing API key: set ${env} or pass --key"));
         }
-        Ok(Self { base, flavor, model: model.unwrap_or(&default_model).to_string(), key, effort: None })
+        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(300)).no_delay(true).build();
+        Ok(Self {
+            base,
+            flavor,
+            model: model.unwrap_or(&default_model).to_string(),
+            key,
+            effort: None,
+            agent,
+            reply_tokens: 4096,
+        })
     }
 
     pub fn with_effort(mut self, effort: Option<&str>) -> Self {
         self.effort = effort.map(str::to_string).filter(|e| e != "off");
+        self
+    }
+
+    pub fn with_reply_tokens(mut self, n: u64) -> Self {
+        self.reply_tokens = n.max(256);
         self
     }
 
@@ -93,7 +110,8 @@ impl Llm {
                 let mut all = vec![json!({"role": "system", "content": system})];
                 all.extend(turns);
                 ("/chat/completions", vec![("Authorization".to_string(), format!("Bearer {}", self.key))], {
-                    let mut b = json!({"model": self.model, "temperature": 0, "messages": all});
+                    let mut b = json!({"model": self.model, "temperature": 0, "max_tokens": self.reply_tokens,
+                                       "messages": all});
                     if let Some(e) = &self.effort {
                         b["reasoning_effort"] = json!(e);
                     }
@@ -127,7 +145,7 @@ impl Llm {
         let payload = body.to_string();
         let mut last = String::new();
         for attempt in 1..=3 {
-            match post(&url, &headers, &payload, self.flavor) {
+            match post(&self.agent, &url, &headers, &payload, self.flavor) {
                 Ok(v) => return Ok(v),
                 // retrying a bad-request or auth error only burns time and quota
                 Err(e) if ["HTTP 400", "HTTP 401", "HTTP 403", "HTTP 404"].iter().any(|c| e.starts_with(c)) => {
@@ -145,8 +163,14 @@ impl Llm {
     }
 }
 
-fn post(url: &str, headers: &[(String, String)], body: &str, flavor: Flavor) -> Result<(String, u64), String> {
-    let mut req = ureq::post(url).timeout(Duration::from_secs(300)).set("Content-Type", "application/json");
+fn post(
+    agent: &ureq::Agent,
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    flavor: Flavor,
+) -> Result<(String, u64), String> {
+    let mut req = agent.post(url).set("Content-Type", "application/json");
     for (k, v) in headers {
         req = req.set(k, v);
     }
@@ -159,6 +183,10 @@ fn post(url: &str, headers: &[(String, String)], body: &str, flavor: Flavor) -> 
         Err(e) => return Err(e.to_string()),
     };
     let v: Value = serde_json::from_str(&text).map_err(|e| format!("response is not JSON: {e}"))?;
+    // a reply cut at the cap usually means the step was too big; surface it, do not hide it
+    if v["choices"][0]["finish_reason"].as_str() == Some("length") {
+        eprintln!("warning: reply hit the token cap and was cut short");
+    }
     let content = match flavor {
         Flavor::OpenAi => v["choices"][0]["message"]["content"].as_str().unwrap_or_default().to_string(),
         Flavor::Anthropic => v["content"]

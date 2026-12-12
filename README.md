@@ -15,7 +15,7 @@ export DEEPSEEK_API_KEY=sk-...
 ./target/release/conch --task "count the lines of every .log under /work and write summary.txt"
 ```
 
-Each turn the model replies with one ```bash block, conch runs it in the sandbox and pastes the result back; a reply of `DONE` ends the run.
+Each turn the model replies with one ```bash block, conch runs it in the sandbox and pastes the result back; a reply of `DONE` ends the run. A block is meant to carry a whole step - locate, edit, verify - so several commands per turn are normal, and every observation ends with a `[changed]` diffstat so a silent no-op edit cannot pass for a fix. `--max-steps` is also stated in the prompt as a hard budget: the model stops when it believes it is done, or when the budget runs out.
 
 ## Providers
 
@@ -37,7 +37,7 @@ Keys come from the environment (`DEEPSEEK_API_KEY` and friends) and **never ente
 
 ## What the sandbox does
 
-One command = one throwaway namespace + one cgroup.
+One turn = one throwaway namespace + one cgroup.
 
 - **cgroup v2**: `memory.max`, `pids.max`, `cpu.max`, `memory.oom.group=1`; a timeout kills the whole group in one shot via `cgroup.kill`, so `sleep 999 &` does not survive
 - **namespaces**: mount / pid / net / uts / ipc all isolated; `pivot_root` swaps in a minimal root with `/bin /lib /usr /etc` bind-mounted read-only
@@ -112,6 +112,6 @@ DEEPSEEK_API_KEY=sk-... make eval                        # 16 tasks per agent, 6
 python3 evals/tools/report.py                            # render the comparison table
 ```
 
-Latest result (see `evals/REPORT.md`): both agents fix 16/16, but conch averages 30.9 steps / 798s while pi averages 10.5 steps / 288s. The gap is not runtime overhead, it is tool granularity — with only bash, reading a single line costs a full round trip. That is the trade conch makes on purpose: it hands "which tools should exist" back to the model and bash, and pays in turns.
+Latest result (see `evals/REPORT.md`): conch costs about **half the tokens** of pi (1.76M vs 3.5M over 16 tasks) and loses on steps and wall clock (~20 vs ~12 steps, ~35s vs ~24s per task). At budget 12 it drops to ~41k tokens per task but starts failing the hardest JVM/C++ tasks. The step gap is not runtime overhead, it is tool granularity — with only bash, reading a single line costs a full round trip. That is the trade conch makes on purpose: it hands "which tools should exist" back to the model and bash, and pays in turns.
 
 Intermediate runs (`evals/runs/`) stay out of the repo; `evals/tasks/` and the fixture are committed, and the `evals` CI job uses `check_tasks.py` to prove "patch applies, buggy code goes red, clean code goes green".

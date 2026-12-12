@@ -17,14 +17,31 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 const SYSTEM: &str = "\
-You are conch, a shell agent. Solve the task by running bash.
-Reply with exactly one ```bash block per turn. When the task is complete, reply with the single line: DONE
+You are conch, a shell agent. Every turn you get one bash block, so make that block carry a whole
+step of the work.
+
+You have a hard budget of {steps} steps. Each step costs a full round trip, so spend them on the
+work itself, not on looking around. Once the failing check passes, stop: do not audit the rest of
+the project, and do not fix things nobody asked about.
+
+Reply with exactly one ```bash block per turn. Put every command that step needs inside it,
+joined with `;` so one failure does not skip the rest, and print `exit=$?` after each command.
+A step finds what it needs, makes the change, and proves the change - all in that block.
+
+Work like a surgeon:
+- When something fails, run just that one failing check and read the first traceback, not the tail
+  of the whole suite.
+- Search the project at most once; go straight to the file the error names.
+- Change only what the report is about. Do not fix imports, style or other services on the way.
+- Fix the rule, not the symptom: a green check only counts if the rule itself is now right, not
+  just unreachable from that one caller.
+
+When the work is finished and proven, reply with the single line: DONE
 
 Environment:
 - /work is the only writable directory. The rest of the filesystem is read-only.
-- There is no network.
-- Every command runs in a fresh process. Only files under /work survive between commands.
-- Prefer one command that finishes the job over many that explore. Keep output small.";
+- There is no network. Each block runs in a fresh process; only files under /work survive.
+- Observations are truncated, so read line ranges instead of whole files and keep output short.";
 
 const USAGE: &str = "\
 conch — a minimal shell agent runtime
@@ -42,6 +59,7 @@ Options
   --max-steps <n>    default 20
   --timeout <secs>   per-command timeout, default 120
   --mem <MB>         memory cap, default 512
+  --reply-tokens <n> cap on one reply, default 4096
   --no-sandbox       run unisolated (debugging only, no protection at all)
 
 Exit code: 0 = the model declared done, 1 = out of steps or an error";
@@ -70,6 +88,7 @@ fn main() {
     let mem_mb: u64 = num(&argv, "--mem", 512);
     let timeout: u64 = num(&argv, "--timeout", 120);
     let no_sandbox = argv.iter().any(|a| a == "--no-sandbox");
+    let reply_tokens: u64 = num(&argv, "--reply-tokens", 4096);
 
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", work.display())));
 
@@ -90,7 +109,7 @@ fn main() {
         get(&argv, "--base-url").as_deref(),
         get(&argv, "--key").as_deref(),
     )
-    .map(|l| l.with_effort(get(&argv, "--effort").as_deref()))
+    .map(|l| l.with_effort(get(&argv, "--effort").as_deref()).with_reply_tokens(reply_tokens))
     .unwrap_or_else(|e| die(&e));
 
     let sandbox = open_sandbox(&work, no_sandbox);
@@ -100,11 +119,12 @@ fn main() {
 
     let started = Instant::now();
     let (mut steps, mut tokens, mut done) = (0usize, 0u64, false);
+    let system = SYSTEM.replace("{steps}", &max_steps.to_string());
     let mut msgs = vec![Msg::user(task)];
 
     while steps < max_steps {
         steps += 1;
-        let (reply, t) = match llm.complete(SYSTEM, &msgs) {
+        let (reply, t) = match llm.complete(&system, &msgs) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("model call failed: {e}");
@@ -134,11 +154,11 @@ fn main() {
                         serde_json::json!({"step": steps, "cmd": cmd, "exit": out.exit, "timed_out": out.timed_out})
                     );
                 }
-                msgs.push(Msg::user(format!("Observation:\n{}", render(&cmd, &out))));
+                msgs.push(Msg::user(format!("Observation (step {steps}/{max_steps}):\n{}", render(&cmd, &out))));
             }
-            None => msgs.push(Msg::user(
-                "No ```bash block found. Reply with exactly one bash block per turn, and DONE when finished.",
-            )),
+            None => msgs.push(Msg::user(format!(
+                "No ```bash block found (step {steps}/{max_steps}). Reply with one bash block, or DONE when finished.",
+            ))),
         }
     }
 
@@ -156,22 +176,38 @@ fn main() {
     std::process::exit(if done { 0 } else { 1 });
 }
 
-/// One turn allows exactly one action: run a bash block, or declare done.
+/// One turn allows exactly one action: run the bash of that turn, or declare done.
+/// Several blocks in one reply are joined in order, so a model that splits a step over two
+/// fences still spends one turn on it.
 fn parse(reply: &str) -> Option<Action> {
-    if let Some(start) = reply.find("```") {
-        let rest = &reply[start + 3..];
-        let body = rest.split_once('\n').map_or(rest, |(_, b)| b);
-        if let Some(end) = body.find("```") {
-            let cmd = body[..end].trim();
-            if !cmd.is_empty() {
-                return Some(Action::Run(cmd.to_string()));
-            }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut rest = reply;
+    while let Some(start) = rest.find("```") {
+        let after = &rest[start + 3..];
+        let body = after.split_once('\n').map_or(after, |(_, b)| b);
+        let Some(end) = body.find("```") else { break };
+        if !body[..end].trim().is_empty() {
+            parts.push(body[..end].trim());
         }
+        rest = &body[end + 3..];
+    }
+    if !parts.is_empty() {
+        return Some(Action::Run(parts.join("\n")));
     }
     reply.lines().any(|l| l.trim().eq_ignore_ascii_case("done")).then_some(Action::Done)
 }
 
+/// What the turn changed, appended to its own output. A silent `sed` that matches nothing looks
+/// exactly like a successful edit otherwise, and the model then "verifies" a change nobody made.
+const CHANGED: &str = r#"
+if git rev-parse --git-dir >/dev/null 2>&1; then
+  s=$(git diff --stat -- . 2>/dev/null | tail -6)
+  [ -n "$s" ] && printf '\n[changed]\n%s\n' "$s"
+fi
+"#;
+
 fn exec(sandbox: Option<&Sandbox>, work: &Path, shell: &str, lim: &Limits) -> Output {
+    let shell = &format!("{shell}{CHANGED}");
     if let Some(sb) = sandbox {
         return sb.run(shell, lim).unwrap_or_else(|e| Output {
             stdout: String::new(),
@@ -218,12 +254,17 @@ fn render(cmd: &str, out: &Output) -> String {
     format!("$ {cmd}\n[exit {}]\n{}", out.exit, truncate(&body, 3000))
 }
 
+/// Keep the head and the tail, drop the middle: context comes first, the failure usually last.
 fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
+    let total = s.chars().count();
+    if total <= n {
         return s.to_string();
     }
-    let head: String = s.chars().take(n).collect();
-    format!("{head}\n…(truncated)")
+    let head_n = n * 2 / 5;
+    let tail_n = n - head_n;
+    let head: String = s.chars().take(head_n).collect();
+    let tail: String = s.chars().skip(total - tail_n).collect();
+    format!("{head}\n…({} chars elided, use line ranges)\n{tail}", total - n)
 }
 
 fn get(argv: &[String], name: &str) -> Option<String> {
@@ -276,9 +317,16 @@ mod tests {
     }
 
     #[test]
-    fn truncate_respects_char_boundary() {
+    fn truncate_keeps_head_and_tail() {
         let s = "abcdefg";
-        assert_eq!(truncate(s, 2), "ab\n…(truncated)");
+        assert_eq!(truncate(s, 5), "ab\n…(2 chars elided, use line ranges)\nefg");
         assert_eq!(truncate(s, 99), s);
+        assert_eq!(truncate("café—ok", 4), "c\n…(3 chars elided, use line ranges)\n—ok");
+    }
+
+    #[test]
+    fn several_blocks_are_one_turn() {
+        let r = "first\n```bash\ncd /work\n```\nthen\n```sh\nls\n```";
+        assert_eq!(action(r), Some(Action::Run("cd /work\nls".into())));
     }
 }
