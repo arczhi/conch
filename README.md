@@ -92,7 +92,7 @@ On macOS `make ci` stops at `cargo clippy`: the sandbox is built on Linux-only l
 the build container instead:
 
 ```bash
-docker run --rm -v "$PWD":/app -w /app -e CARGO_TARGET_DIR=/app/target-arm64 \
+docker run --rm -v "$PWD":/app -w /app \
   rust:1-alpine sh -c 'apk add --no-cache musl-dev gcc bash python3 && make ci'
 ```
 
