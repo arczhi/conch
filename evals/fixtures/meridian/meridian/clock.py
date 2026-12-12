@@ -55,16 +55,16 @@ class BusinessClock:
         return local.date()
 
     def day_start(self, day: dt.date) -> dt.datetime:
-        """营业日的开始时刻,本地 aware。"""
+        """Start of the business day, local aware."""
         local = dt.datetime.combine(day, dt.time(hour=self.start_hour), tzinfo=self.tz)
         return local
 
     def day_end(self, day: dt.date) -> dt.datetime:
-        """营业日的结束时刻 = 下一天的开始。右开区间。"""
+        """End of the business day = the next start. Half-open."""
         return self.day_start(day + dt.timedelta(days=1))
 
     def day_range(self, day: dt.date) -> tuple:
-        """返回 UTC 的 [start, end),直接拿去查库。"""
+        """The plain UTC [start, end) pair, ready for a query."""
         return self.to_utc(self.day_start(day)), self.to_utc(self.day_end(day))
 
     def day_range_local(self, day: dt.date) -> tuple:
