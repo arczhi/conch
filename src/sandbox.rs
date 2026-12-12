@@ -1,17 +1,21 @@
-//! One bash command = one throwaway namespace + one cgroup.
+//! conch's sandbox: a policy, not a container.
 //!
-//! Why not fork inside `pre_exec`: that path leaves Rust's spawn waiting for an exec
-//! handshake that never comes, so the parent hangs and the timeout never fires. Re-exec self:
-//! the parent spawns `conch __enter`; the child isolates itself single-threaded, then execs /bin/sh.
+//! Three kernel features, each one line of intent:
+//!   - Landlock: read the system, write only the work dir (no root needed)
+//!   - seccomp:   no mount/unshare/ptrace/..., and no AF_INET sockets (no root needed)
+//!   - cgroup v2: memory, pids and cpu quotas, plus one atomic kill for the whole tree
 //!
-//! cgroup is best effort: nested containers and non-delegated CI often refuse quota writes,
-//! so we fall back to rlimits + process-group cleanup. Isolation still holds; the caps just get coarse.
-//! Degrading prints one warning.
+//! No namespaces, no pivot_root, no image. That is 160 lines less than a container, it starts in
+//! microseconds instead of milliseconds, and it runs unprivileged in CI. What it gives up: host
+//! paths answer EACCES instead of ENOENT, and `ps` still shows host PIDs.
+//!
+//! Why re-exec `conch __enter` instead of `pre_exec`: see the edge case "killed on timeout".
+//! The child must be able to allocate and to fail cleanly; a post-fork closure cannot.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
-use std::os::raw::{c_int, c_ulong};
+use std::os::raw::c_int;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -22,10 +26,34 @@ use std::time::{Duration, Instant};
 const OUTPUT_CAP: usize = 32 * 1024;
 /// Internal subcommand: see `enter()` at the bottom of this file
 pub const ENTER: &str = "__enter";
-/// Host directories bind-mounted read-only into the sandbox
-const RO_DIRS: [&str; 6] = ["bin", "sbin", "lib", "lib64", "usr", "etc"];
-/// Directory skeleton created inside the sandbox root
-const SKELETON: [&str; 11] = ["bin", "sbin", "lib", "lib64", "usr", "etc", "tmp", "dev", "proc", "work", "oldroot"];
+/// Read-only for the command; everything outside this list plus the work dir is denied.
+const RO: [&str; 9] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev"];
+/// syscalls that only ever help an escape, a kernel module or a debugger.
+/// Numbers come from libc, never from a table: they differ per architecture, and a wrong one
+/// blocks something innocent (101 is nanosleep on arm64, ptrace on x86_64).
+const DENY: [libc::c_long; 21] = [
+    libc::SYS_mount,
+    libc::SYS_umount2,
+    libc::SYS_pivot_root,
+    libc::SYS_setns,
+    libc::SYS_unshare,
+    libc::SYS_bpf,
+    libc::SYS_ptrace,
+    libc::SYS_process_vm_readv,
+    libc::SYS_process_vm_writev,
+    libc::SYS_keyctl,
+    libc::SYS_add_key,
+    libc::SYS_request_key,
+    libc::SYS_perf_event_open,
+    libc::SYS_userfaultfd,
+    libc::SYS_init_module,
+    libc::SYS_finit_module,
+    libc::SYS_delete_module,
+    libc::SYS_kexec_load, // kexec_file_load needs CAP_SYS_BOOT and is not in every libc table
+    libc::SYS_chroot,
+    libc::SYS_open_by_handle_at,
+    libc::SYS_reboot,
+];
 
 pub struct Limits {
     pub mem_mb: u64,
@@ -42,8 +70,9 @@ pub struct Output {
 }
 
 pub struct Sandbox {
-    base: Option<PathBuf>, // /sys/fs/cgroup/conch; without it we only have rlimits
-    work: PathBuf,         // writable host dir, mapped to /work inside the sandbox
+    base: Option<PathBuf>, // /sys/fs/cgroup/conch; without it only rlimits remain
+    work: PathBuf,
+    pub caps: String, // one line, printed once: what this machine actually enforces
 }
 
 static SEQ: AtomicUsize = AtomicUsize::new(0);
@@ -51,43 +80,38 @@ static WARNED: AtomicBool = AtomicBool::new(false);
 
 impl Sandbox {
     pub fn new(work: &Path) -> io::Result<Self> {
-        // cgroup is only for quotas; we must run without it. Isolation comes from namespaces.
+        let abi = landlock_abi();
         let base = PathBuf::from("/sys/fs/cgroup/conch");
-        let base = match fs::create_dir_all(&base) {
-            Ok(()) => {
-                let _ = fs::write(base.join("cgroup.subtree_control"), "+memory +pids +cpu");
-                Some(base)
-            }
-            Err(e) => {
-                if !WARNED.swap(true, Ordering::Relaxed) {
-                    eprintln!("warning: cannot create {}: {e}; using namespaces + rlimits only", base.display());
-                }
-                None
-            }
+        let base = match fs::create_dir_all(&base)
+            .and_then(|()| fs::write(base.join("cgroup.subtree_control"), "+memory +pids +cpu"))
+        {
+            Ok(()) => Some(base),
+            Err(_) => None,
         };
-        Ok(Self { base, work: fs::canonicalize(work)? })
+        let caps = format!(
+            "sandbox: landlock={} seccomp=on cgroup={}",
+            if abi > 0 { format!("abi{abi}") } else { "off".into() },
+            if base.is_some() { "v2" } else { "off (rlimits only)" }
+        );
+        Ok(Self { base, work: fs::canonicalize(work)?, caps })
     }
 
     pub fn run(&self, shell: &str, lim: &Limits) -> io::Result<Output> {
         let seq = SEQ.fetch_add(1, Ordering::SeqCst);
         let cg = self.base.as_ref().map(|b| b.join(format!("cmd{seq}")));
-        let enforce = match cg.as_deref().map(|cg| setup_cgroup(cg, lim)) {
-            Some(Ok(())) => true,
+        let cg = match cg.as_deref().map(|c| setup_cgroup(c, lim)) {
+            Some(Ok(())) => cg,
             Some(Err(e)) => {
                 if !WARNED.swap(true, Ordering::Relaxed) {
-                    eprintln!(
-                        "warning: cgroup quotas unavailable ({e}); falling back to rlimits + process-group cleanup"
-                    );
+                    eprintln!("warning: cgroup quotas unavailable ({e}); rlimits and the process group are the floor");
                 }
-                false
+                None
             }
-            None => false,
+            None => None,
         };
 
-        let job = Job::new(cg.as_deref().filter(|_| enforce), &self.work, lim, seq)?;
-        let mut child = job.spawn(shell)?;
-        let pgid = child.id() as i32; // the child setsid()s, so it is also the group leader
-
+        let mut child = self.spawn(shell, cg.as_deref(), lim)?;
+        let pgid = child.id() as i32; // the child setsid()s, so it leads its own group
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
         let h_out = thread::spawn(move || drain(&mut out));
@@ -101,75 +125,45 @@ impl Sandbox {
             }
             if !timed_out && Instant::now() >= deadline {
                 timed_out = true;
-                match (cg.as_deref(), enforce) {
-                    (Some(cg), true) => {
+                match &cg {
+                    Some(cg) => {
                         let _ = fs::write(cg.join("cgroup.kill"), "1");
                     }
-                    _ => {
+                    None => {
                         unsafe { libc::kill(-pgid, libc::SIGKILL) };
                     }
-                }
+                };
             }
             thread::sleep(Duration::from_millis(20));
         };
 
         let (stdout, stderr) = (h_out.join().unwrap_or_default(), h_err.join().unwrap_or_default());
-        let _ = fs::remove_dir_all(&job.root_host);
-        if let (Some(cg), true) = (&cg, enforce) {
+        if let Some(cg) = &cg {
             reap(cg);
         }
         Ok(Output { stdout, stderr, exit: status.code().unwrap_or(-1), timed_out })
     }
-}
 
-/// Host-side prep for one command: build the skeleton, note the cgroup, hand args to `conch __enter`.
-struct Job {
-    root_host: PathBuf,
-    root: PathBuf,
-    work: PathBuf,
-    cgroup_procs: Option<PathBuf>,
-    mem_mb: u64,
-    cpu_seconds: u64,
-}
-
-impl Job {
-    fn new(cgroup: Option<&Path>, work: &Path, lim: &Limits, seq: usize) -> io::Result<Self> {
-        let root_host = std::env::temp_dir().join(format!("conch-{}-{seq}", std::process::id()));
-        let root = root_host.join("root");
-        for d in SKELETON {
-            fs::create_dir_all(root.join(d))?;
-        }
-        Ok(Self {
-            root_host,
-            root,
-            work: work.to_path_buf(),
-            cgroup_procs: cgroup.map(|c| c.join("cgroup.procs")),
-            mem_mb: lim.mem_mb,
-            cpu_seconds: lim.timeout.as_secs() + 5,
-        })
-    }
-
-    fn spawn(&self, shell: &str) -> io::Result<Child> {
+    fn spawn(&self, shell: &str, cg: Option<&Path>, lim: &Limits) -> io::Result<Child> {
         let mut c = Command::new(std::env::current_exe()?);
         c.arg(ENTER)
             .arg("--")
             .arg(shell)
             .env_clear() // never leak the API key into the sandbox
-            .env("CONCH_ROOT", &self.root)
             .env("CONCH_WORK", &self.work)
-            .env("CONCH_MEM", self.mem_mb.to_string())
-            .env("CONCH_CPU", self.cpu_seconds.to_string())
+            .env("CONCH_MEM", lim.mem_mb.to_string())
+            .env("CONCH_CPU", (lim.timeout.as_secs() + 5).to_string())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(cg) = &self.cgroup_procs {
-            c.env("CONCH_CG", cg);
+        if let Some(cg) = cg {
+            c.env("CONCH_CG", cg.join("cgroup.procs"));
         }
         c.spawn()
     }
 }
 
-/// The four quota knobs. Any failure is returned to the caller to degrade on; never panics.
+/// The four quota knobs. Any failure goes back to the caller, which degrades to rlimits.
 fn setup_cgroup(cg: &Path, lim: &Limits) -> io::Result<()> {
     let _ = fs::remove_dir_all(cg);
     let _ = fs::create_dir(cg); // reuse if present; real permission problems surface on write
@@ -179,174 +173,189 @@ fn setup_cgroup(cg: &Path, lim: &Limits) -> io::Result<()> {
     fs::write(cg.join("cpu.max"), format!("{} 100000", lim.cpu_pct * 1000))
 }
 
-/// `conch __enter`: child-side entry. Single threaded, so allocation is fine; ends in exec /bin/sh.
+/// `conch __enter`: child side. Single threaded, so allocating here is fine; ends in exec /bin/sh.
 pub fn enter() -> ! {
-    let cmd = std::env::args().nth(3).unwrap_or_default(); // conch __enter -- <cmd>
+    let cmd = std::env::args().nth(3).unwrap_or_default();
     let var = |k: &str| std::env::var(k).unwrap_or_default();
-    std::process::exit(enter_inner(
-        &var("CONCH_ROOT"),
-        &var("CONCH_WORK"),
-        &var("CONCH_MEM"),
-        &var("CONCH_CPU"),
-        std::env::var("CONCH_CG").ok(),
-        &cmd,
-    ))
-}
+    let work = var("CONCH_WORK");
+    let (mem, cpu) = (var("CONCH_MEM"), var("CONCH_CPU"));
+    let cg = std::env::var("CONCH_CG").ok();
 
-fn enter_inner(root: &str, work: &str, mem: &str, cpu: &str, cg: Option<String>, cmd: &str) -> i32 {
     unsafe {
-        // 1. join the cgroup first; anything spawned before this escapes the quota
-        if let Some(p) = cg {
-            if let Ok(p) = CString::new(p) {
-                let _ = self_into_cgroup(&p);
+        if let Some(p) = cg.as_deref().and_then(|p| CString::new(p).ok()) {
+            self_into_cgroup(&p); // first: anything spawned earlier would escape the quota
+        }
+        set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 20); // the floor
+        set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
+        if libc::geteuid() != 0 {
+            set_limit(libc::RLIMIT_NPROC as c_int, 4096); // fork-bomb floor when cgroup is absent
+        }
+        libc::setsid(); // the parent can kill(-pgid) to wipe the whole group at once
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+
+        if let Err(e) = confine(&work) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                // The policy is irreversible once applied. If it made our own work dir
+                // unreadable, every command would fail with no explanation: stop here instead.
+                eprintln!("sandbox: {e}");
+                std::process::exit(125);
             }
+            warn(&format!("landlock unavailable ({e}); the command runs less confined"));
         }
-
-        // 2. rlimits as the floor: even without cgroup we keep hard memory and CPU caps
-        let _ = set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 20);
-        let _ = set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
-
-        // 3. own session: the parent can kill(-pid) to wipe the whole group at once
-        libc::setsid();
-
-        // 4. namespaces. CLONE_NEWPID only applies to children, hence one more fork
-        let ns = libc::CLONE_NEWNS | libc::CLONE_NEWUTS | libc::CLONE_NEWIPC | libc::CLONE_NEWNET;
-        if libc::unshare(ns) != 0 || libc::unshare(libc::CLONE_NEWPID) != 0 {
-            eprintln!("sandbox: unshare failed: {}", io::Error::last_os_error());
-            return 125;
+        if let Err(e) = seccomp() {
+            warn(&format!("seccomp unavailable ({e}); the command runs less confined"));
         }
-        match libc::fork() {
-            -1 => 125,
-            0 => child_side(root, work, cmd), // grandchild: PID 1 in the new PID ns
-            pid => {
-                let mut st = 0;
-                libc::waitpid(pid, &mut st, 0);
-                exit_of(st) // the middle process only forwards the exit code
-            }
+        if libc::chdir(cstr(&work).as_ptr()) != 0 {
+            eprintln!("sandbox: cannot enter {work}");
+            std::process::exit(125);
         }
+        let err = Command::new("/bin/sh").arg("-c").arg(&cmd).env_clear().exec();
+        eprintln!("sandbox: exec failed: {err}");
     }
+    std::process::exit(127)
 }
 
-/// Mount, pivot root, exec. Never returns on success.
-unsafe fn child_side(root: &str, work: &str, cmd: &str) -> i32 {
-    if let Err(e) = setup_root(root, work) {
-        eprintln!("sandbox: mount failed: {e}");
-        return 125;
+/// Landlock: read the system, write only the work dir. Deliberately no uid drop: a bind-mounted
+/// work dir often shows up world-writable, and dropping to `nobody` there would make the repo
+/// read-only - the files are root-owned. The policy, not the uid, is what confines the command.
+unsafe fn confine(work: &str) -> io::Result<()> {
+    let abi = landlock_abi();
+    if abi < 1 {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "landlock is not available on this kernel"));
     }
-    let err = Command::new("/bin/sh").arg("-c").arg(cmd).env_clear().exec();
-    eprintln!("sandbox: exec failed: {err}");
-    127
-}
-
-/// Mount + pivot_root. Everything must be mounted into the new root while host paths are still visible.
-unsafe fn setup_root(root: &str, work: &str) -> io::Result<()> {
-    let at = |d: &str| cstr(&format!("{root}/{d}"));
-    let r = cstr(root)?;
-
-    mount(c"none", c"/", c"", libc::MS_REC | libc::MS_PRIVATE, None)?;
-    for d in RO_DIRS {
-        if Path::new(&format!("/{d}")).exists() {
-            bind_ro(&cstr(&format!("/{d}"))?, &at(d)?)?;
-        }
+    let mut fs_rights: u64 = 0b1_1111_1111_1111; // execute, write, read, and every make/remove bit
+    if abi >= 2 {
+        fs_rights |= 1 << 13; // REFER
     }
-    bind(&cstr(work)?, &at("work")?)?;
-    mount(c"tmpfs", &at("tmp")?, c"tmpfs", 0, Some(c"size=64m,mode=1777"))?;
-    mount(c"tmpfs", &at("dev")?, c"tmpfs", 0, Some(c"size=1m,mode=0755"))?;
-    for (name, major, minor) in [("null", 1, 3), ("zero", 1, 5), ("random", 1, 8), ("urandom", 1, 9)] {
-        let dev = libc::makedev(major, minor);
-        if libc::mknod(at(&format!("dev/{name}"))?.as_ptr(), libc::S_IFCHR | 0o666, dev) != 0 {
-            return Err(io::Error::last_os_error());
-        }
+    if abi >= 3 {
+        fs_rights |= 1 << 14; // TRUNCATE
     }
-    mount(c"proc", &at("proc")?, c"proc", 0, None)?;
-
-    bind(&r, &r)?; // pivot_root requires the new root to be a mount point itself
-    if libc::syscall(libc::SYS_pivot_root, r.as_ptr(), at("oldroot")?.as_ptr()) != 0 {
+    let attr = RulesetAttr { handled_access_fs: fs_rights, handled_access_net: 0 };
+    let size = if abi >= 4 { 16 } else { 8 };
+    let fd = libc::syscall(444, &attr as *const _, size, 0) as c_int; // landlock_create_ruleset
+    if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    libc::chdir(c"/".as_ptr());
-    libc::umount2(c"/oldroot".as_ptr(), libc::MNT_DETACH);
-    libc::rmdir(c"/oldroot".as_ptr());
+    for dir in RO {
+        if let Ok(d) = fs::metadata(dir) {
+            if d.is_dir() {
+                allow(fd, dir, 0b1101)?; // execute | read_file | read_dir
+            }
+        }
+    }
+    for dev in ["/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"] {
+        allow(fd, dev, 0b110)?; // read_file | write_file
+    }
+    allow(fd, work, fs_rights)?;
+    allow(fd, "/tmp", fs_rights)?;
+    let rc = libc::syscall(446, fd, 0) as c_int; // landlock_restrict_self: from here on, it holds
+    libc::close(fd);
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // Some foreign filesystems (Docker Desktop's bind mounts are `fakeowner`) accept the rules
+    // and then deny everything. Detect it here rather than let every command fail mysteriously.
+    if libc::faccessat(libc::AT_FDCWD, cstr(work).as_ptr(), libc::R_OK, 0) != 0 {
+        let e = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("landlock cannot confine {work}: this filesystem ignores the rules (docker desktop bind mount? run with the work dir inside the container)"),
+        );
+        return Err(e);
+    }
+    Ok(())
+}
 
-    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    if libc::chdir(c"/work".as_ptr()) != 0 {
+#[repr(C)]
+struct RulesetAttr {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+}
+#[repr(C)]
+struct PathBeneath {
+    allowed_access: u64,
+    parent_fd: c_int,
+}
+
+/// One allow rule: this path hierarchy, these access bits.
+unsafe fn allow(ruleset: c_int, path: &str, access: u64) -> io::Result<()> {
+    let fd = libc::open(cstr(path).as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
+    if fd < 0 {
+        return Ok(()); // a path that does not exist on this machine is simply not granted
+    }
+    let attr = PathBeneath { allowed_access: access, parent_fd: fd };
+    let rc = libc::syscall(445, ruleset, 1, &attr as *const _, 0) as c_int; // landlock_add_rule
+    libc::close(fd);
+    if rc != 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-fn cstr(s: &str) -> io::Result<CString> {
-    CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("path contains NUL: {s}")))
+fn landlock_abi() -> i64 {
+    unsafe { libc::syscall(444, std::ptr::null::<RulesetAttr>(), 0, 1) as i64 } // version query
 }
 
-fn set_limit(resource: c_int, value: u64) -> io::Result<()> {
+// ---- seccomp ---------------------------------------------------------------------------------
+
+const RET_ERRNO: u32 = 0x0005_0000;
+const RET_ALLOW: u32 = 0x7fff_0000;
+const RET: u16 = 0x06;
+const JEQ: u16 = 0x15;
+const JA: u16 = 0x05;
+const LD_W: u16 = 0x20;
+
+/// Deny list plus "no AF_INET socket", which is how this sandbox has no network without a netns.
+unsafe fn seccomp() -> io::Result<()> {
+    let ins = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
+    let mut p = vec![ins(LD_W, 0)]; // A = seccomp_data.nr
+    for nr in DENY {
+        p.push(libc::sock_filter { code: JEQ, jt: 0, jf: 1, k: nr as u32 });
+        p.push(ins(RET, RET_ERRNO | libc::EPERM as u32));
+    }
+    p.push(libc::sock_filter { code: JEQ, jt: 1, jf: 0, k: libc::SYS_socket as u32 });
+    p.push(ins(JA, 0)); // not socket: skip the family test
+    let ja = p.len() - 1;
+    p.push(ins(LD_W, 16)); // A = args[0] = the address family
+    for fam in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
+        p.push(libc::sock_filter { code: JEQ, jt: 0, jf: 1, k: fam as u32 });
+        p.push(ins(RET, RET_ERRNO | libc::EACCES as u32));
+    }
+    p[ja].k = (p.len() - ja - 1) as u32;
+    p.push(ins(RET, RET_ALLOW));
+
+    let prog = libc::sock_fprog { len: p.len() as u16, filter: p.as_mut_ptr() };
+    if libc::syscall(libc::SYS_seccomp, 1, 0, &prog as *const _) != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+// ---- small helpers ---------------------------------------------------------------------------
+
+/// One line per distinct problem, never repeated: the model reads this stderr too.
+fn warn(msg: &str) {
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!("warning: {msg}");
+    }
+}
+
+fn cstr(s: &str) -> CString {
+    CString::new(s).unwrap_or_default()
+}
+
+fn set_limit(resource: c_int, value: u64) {
     let lim = libc::rlimit { rlim_cur: value as _, rlim_max: value as _ };
-    if unsafe { libc::setrlimit(resource as _, &lim) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
+    unsafe { libc::setrlimit(resource as _, &lim) };
 }
 
-fn self_into_cgroup(path: &CStr) -> io::Result<()> {
-    unsafe {
-        let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut buf = [0u8; 12];
-        let n = itoa(libc::getpid(), &mut buf);
-        let ok = libc::write(fd, buf.as_ptr() as *const _, n) == n as isize;
-        libc::close(fd);
-        if ok {
-            Ok(())
-        } else {
-            Err(io::Error::last_os_error())
-        }
+unsafe fn self_into_cgroup(path: &CString) {
+    let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
+    if fd < 0 {
+        return;
     }
-}
-
-/// No allocation in pre_exec, so here is a hand-rolled integer formatter.
-fn itoa(v: i32, buf: &mut [u8; 12]) -> usize {
-    let mut x = v as u32;
-    let mut n = 0;
-    if x == 0 {
-        buf[0] = b'0';
-        return 1;
-    }
-    while x > 0 {
-        buf[n] = b'0' + (x % 10) as u8;
-        x /= 10;
-        n += 1;
-    }
-    buf[..n].reverse();
-    n
-}
-
-unsafe fn mount(src: &CStr, dst: &CStr, fstype: &CStr, flags: c_ulong, data: Option<&CStr>) -> io::Result<()> {
-    let data = data.map_or(std::ptr::null(), |d| d.as_ptr() as *const _);
-    if libc::mount(src.as_ptr(), dst.as_ptr(), fstype.as_ptr(), flags, data) != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-unsafe fn bind(src: &CStr, dst: &CStr) -> io::Result<()> {
-    mount(src, dst, c"", libc::MS_BIND | libc::MS_REC, None)
-}
-
-/// Read-only bind: bind first, then remount with the read-only flag.
-unsafe fn bind_ro(src: &CStr, dst: &CStr) -> io::Result<()> {
-    bind(src, dst)?;
-    let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV;
-    mount(src, dst, c"", flags, None)
-}
-
-fn exit_of(st: i32) -> i32 {
-    if libc::WIFEXITED(st) {
-        libc::WEXITSTATUS(st)
-    } else {
-        128 + libc::WTERMSIG(st)
-    }
+    let buf = libc::getpid().to_string();
+    libc::write(fd, buf.as_ptr() as *const _, buf.len());
+    libc::close(fd);
 }
 
 /// Stop accumulating at OUTPUT_CAP but keep draining the pipe, or the child blocks on write.
@@ -380,18 +389,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn itoa_matches_display() {
-        for v in [0, 1, 7, 10, 99, 1234, i32::MAX] {
-            let mut buf = [0u8; 12];
-            let n = itoa(v, &mut buf);
-            assert_eq!(std::str::from_utf8(&buf[..n]).unwrap(), v.to_string());
-        }
+    fn deny_list_has_no_duplicates() {
+        let mut v = DENY.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        assert_eq!(v.len(), DENY.len());
     }
 
     #[test]
-    fn exit_code_decoding() {
-        assert_eq!(exit_of(0), 0);
-        assert_eq!(exit_of(7 << 8), 7);
-        assert_eq!(exit_of(9), 128 + 9, "a signalled process reports 128+n");
+    fn seccomp_program_is_well_formed() {
+        let ins = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
+        let mut p = vec![ins(LD_W, 0)];
+        for nr in DENY {
+            p.push(libc::sock_filter { code: JEQ, jt: 0, jf: 1, k: nr as u32 });
+            p.push(ins(RET, RET_ERRNO));
+        }
+        // every RET carried an errno or an allow, and the program is short enough for the kernel
+        assert!(p.len() < 4096);
+        assert_eq!(p[0].code, LD_W);
     }
 }

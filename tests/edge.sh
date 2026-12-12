@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Sandbox edge-case suite for conch. Needs root (writable cgroup v2) + Linux.
+# Sandbox edge cases for conch. Runs unprivileged on Linux (no --privileged, no root needed).
 #   BIN=./target/release/conch ./tests/edge.sh
 set -uo pipefail
 
@@ -29,9 +29,10 @@ if ! printf '%s' "$pre" | grep -q '^exit=0'; then
 	printf '%s\n' "$pre"
 	exit 1
 fi
-# Without writable cgroup (Docker Desktop), pids.max cannot be checked: skip instead of faking a pass
+has "landlock is active" 'landlock=abi[0-9]' "$pre"
+# Without a writable cgroup (Docker Desktop, unprivileged CI), pids.max cannot be checked
 CG=1
-printf '%s' "$pre" | grep -qE 'cgroup quotas unavailable|cannot create /sys/fs/cgroup' && CG=0
+printf '%s' "$pre" | grep -q 'cgroup=off' && CG=0
 
 echo "[1] Execution and exit codes"
 r=$(run 'echo hello'); has "stdout captured" 'hello' "$r"; has "exit=0" '^exit=0' "$r"
@@ -39,33 +40,34 @@ r=$(run 'exit 7'); has "exit code passed through" '^exit=7' "$r"
 r=$(run 'echo out; echo err >&2'); has "stdout and stderr split" 'out' "$(stdout_of "$r")"
 hasnt "stderr kept out of stdout" 'err' "$(stdout_of "$r")"
 
-echo "[2] Filesystem boundary"
-r=$(run 'pwd'); has "cwd is /work" '^/work$' "$(stdout_of "$r")"
+echo "[2] Filesystem boundary (Landlock policy)"
+r=$(run 'pwd'); has "cwd is the work dir" "^$WORK\$" "$(stdout_of "$r")"
 run 'echo persisted > f.txt' >/dev/null
 r=$(run 'cat f.txt'); has "work persists across commands" 'persisted' "$(stdout_of "$r")"
-r=$(run 'touch /etc/pwned 2>&1'); has "root filesystem is read-only" 'Read-only' "$(stdout_of "$r")"
-r=$(run 'ls /Users /home 2>&1'); has "host dirs are invisible" 'No such file' "$(stdout_of "$r")"
-r=$(run 'ls /oldroot 2>&1'); has "oldroot unmounted after pivot" 'No such file' "$(stdout_of "$r")"
-r=$(run 'ls /'); hasnt "no host paths in root" 'Users|home' "$(stdout_of "$r")"
-r=$(run 'echo x > /dev/null && head -1 /proc/self/status'); has "/dev/null and /proc work" 'Name:' "$(stdout_of "$r")"
-r=$(run 'df -h /tmp | tail -1'); has "/tmp is its own tmpfs" 'tmpfs' "$(stdout_of "$r")"
+r=$(run 'mkdir -p d && echo x > d/y && cat d/y'); has "write inside work allowed" '^x$' "$(stdout_of "$r")"
+r=$(run 'touch /etc/pwned 2>&1'); has "write outside work denied" 'ermission denied|Read-only' "$(stdout_of "$r")"
+r=$(run 'ls /root 2>&1'); has "unlisted paths are unreadable" 'ermission denied' "$(stdout_of "$r")"
+r=$(run 'cat /etc/hostname >/dev/null && echo ETCOK'); has "system dirs stay readable" 'ETCOK' "$(stdout_of "$r")"
+r=$(run 'cd /tmp && echo t > tmpfile && echo TMPOK'); has "/tmp is writable scratch" 'TMPOK' "$(stdout_of "$r")"
+r=$(run 'head -1 /proc/self/status'); has "/proc is readable" 'Name:' "$(stdout_of "$r")"
 
-echo "[3] Process and network isolation"
-r=$(run 'echo $$'); has "the command runs as PID 1" '^1$' "$(stdout_of "$r")"
-# /sys is not mounted in the sandbox, so network state is only visible via /proc/net
-r=$(run 'cat /proc/net/dev'); has "lo exists" 'lo:' "$(stdout_of "$r")"
-hasnt "no host interfaces" 'eth0|wlan0|ens' "$(stdout_of "$r")"
-r=$(run 'cat /proc/net/route'); hasnt "no default route (really offline)" '^00000000' "$(stdout_of "$r")"
-r=$(run 'echo "$PATH"'); hasnt "no host paths in PATH" '/Users/|/opt/homebrew|/usr/local' "$(stdout_of "$r")"
-r=$(run 'env | grep -c "PATH\|KEY\|TOKEN" || true'); has "no key or token leaks" '^0$' "$(stdout_of "$r")"
+echo "[3] Privilege boundaries (seccomp + no_new_privs)"
+# Seccomp: 2 means a filter is installed (mode filter, not strict); /proc makes that visible.
+r=$(run 'grep -E "^Seccomp" /proc/self/status'); has "seccomp filter installed" 'Seccomp:[[:space:]]*2' "$r"
+r=$(run 'grep -E "^NoNewPrivs" /proc/self/status'); has "no_new_privs set" 'NoNewPrivs:[[:space:]]*1' "$r"
+r=$(run 'unshare -U true 2>&1'); has "new user namespace denied" 'ermission|not permitted|Operation|not found' "$r"
+r=$(run 'chroot / true 2>&1'); has "chroot denied" 'ermission|not permitted|Operation' "$r"
+r=$(run 'python3 -c "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)" 2>&1'); has "AF_INET socket refused: no network" 'ermission denied' "$r"
+r=$(run 'python3 -c "import socket; socket.socket(socket.AF_UNIX); print(\"UNIXOK\")" 2>&1'); has "AF_UNIX still allowed" 'UNIXOK' "$r"
+r=$(run 'echo $$'); hasnt "not a new pid namespace" '^1$' "$(stdout_of "$r")"
+r=$(run 'env | grep -c "KEY\|TOKEN\|SECRET" || true'); has "no key or token leaks" '^0$' "$(stdout_of "$r")"
 
 echo "[4] Resource limits"
 timeout 20 "$BIN" --work "$WORK" --mem "$MEM" --timeout 1 --probe 'echo start; sleep 47' >/tmp/t.out 2>&1
-has "killed on timeout" '^timed_out=1' "$(cat /tmp/t.out)"
+has "killed on timeout" '(^|\n)timed_out=1' "$(cat /tmp/t.out)"
 sleep 1
-if pgrep -f 'sleep 47' >/dev/null; then bad "grandchild cleaned up" "sleep 47 still alive"; else ok "grandchild cleaned up"; fi
-# the allocation scales with --mem, so this holds for any memory setting
-oversize=$(((MEM + 128) * 1024 * 1024))
+if pgrep -f 'sleep 47' >/dev/null; then bad "process group cleaned up" "sleep 47 still alive"; else ok "process group cleaned up"; fi
+oversize=$(((MEM + 128) * 1024 * 1024)) # the cap scales with --mem, so this holds at any setting
 r=$(run "x=\$(head -c $oversize /dev/zero | tr \"\\0\" a); echo ALLOC_OK"); hasnt "killed when over the memory cap" 'ALLOC_OK' "$(stdout_of "$r")"
 if [ "$CG" = 1 ]; then
 	r=$(run 'i=0; while [ $i -lt 400 ]; do sleep 9 & i=$((i+1)); done; echo LEAK' 10); hasnt "fork bomb stopped by pids.max" 'LEAK' "$(stdout_of "$r")"

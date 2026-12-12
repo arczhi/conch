@@ -3,7 +3,41 @@
 Model `deepseek-flash`, effort `medium`, same key, same repos, same tasks, one run per task.
 The chat transcript is the same on both sides, so the numbers compare the runtimes, not the model.
 
-## Run `20261212-164800` - current runtime
+## Run `20261212-180758` - policy sandbox + step-reduction pass
+
+| task | lang | conch | steps | time | tokens | pi | steps | time | tokens |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 01-rounding | python | ✅ | 20 | 34.3s | 121804 | ✅ | 8 | 11.4s | 110812 |
+| 02-discount-stacking | python | ✅ | 20 | 29.7s | 109737 | ✅ | 11 | 20.0s | 191456 |
+| 03-tax-base | python | ✅ | 24 | 49.1s | 149205 | ✅ | 15 | 34.8s | 366329 |
+| 04-reserve-atomicity | python | ✅ | 16 | 25.6s | 110292 | ✅ | 11 | 15.4s | 197869 |
+| 05-order-transitions | python | ✅ | 24 | 46.8s | 161060 | ✅ | 20 | 42.6s | 741894 |
+| 06-refund-quota | python | ✅ | 24 | 22.1s | 74238 | ✅ | 19 | 47.8s | 444185 |
+| 07-pagination | python | ✅ | 18 | 38.3s | 158612 | ✅ | 14 | 17.5s | 193973 |
+| 08-business-day | python | ✅ | 18 | 29.1s | 121703 | ✅ | 12 | 30.0s | 292534 |
+| 09-csv-export | python | ✅ | 13 | 21.7s | 55928 | ✅ | 8 | 9.8s | 110361 |
+| 10-csv-import-sku | python | ✅ | 18 | 19.8s | 99724 | ✅ | 8 | 9.2s | 109616 |
+| 11-go-rounding | go | ✅ | 11 | 15.1s | 39713 | ✅ | 9 | 13.4s | 131866 |
+| 12-node-tax | node | ✅ | 10 | 12.2s | 35112 | ✅ | 7 | 8.2s | 99128 |
+| 13-java-business-day | java | ✅ | 24 | 39.6s | 155003 | ✅ | 12 | 33.7s | 183570 |
+| 14-rust-ledger-sign | rust | ✅ | 8 | 8.7s | 19118 | ✅ | 11 | 26.3s | 144659 |
+| 15-c-barcode-checksum | c | ✅ | 20 | 28.7s | 95876 | ✅ | 11 | 27.4s | 150558 |
+| 16-cpp-stock-atomic | cpp | ❌ | 24 | 25.8s | 117368 | ✅ | 10 | 28.7s | 178195 |
+
+- **conch**: 15/16 fixed, 447s, 1,624,493 tokens, 17.8 steps on average, 27.9s per task
+- **pi**: 16/16 fixed, 376s, 3,647,005 tokens, 11.9 steps on average, 23.5s per task
+
+What this run says: the sandbox rewrite cost nothing measurable (446s / 1.65M before, 447s / 1.62M
+after, same 15/16), and the three step-reduction features - auto-expanding the line a traceback
+names, collapsing a byte-identical observation, and flagging an edit that changed no file - did not
+move the step count either (17.3 -> 17.8, inside the run-to-run spread of a single-sample suite).
+Token cost per step is where conch still wins by a wide margin: ~5.7k tokens per step against pi's
+~19k, because pi pastes tool schemas and file bodies into a growing transcript.
+
+The honest gap: conch needs ~1.5x the turns and ~1.2x the wall clock, because a read is a round
+trip when bash is the only tool. `16-cpp-stock-atomic` remains the one repeat failure.
+
+## Run `20261212-164800` - runtime before the policy sandbox
 
 | task | lang | conch | steps | time | tokens | pi | steps | time | tokens |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -37,6 +71,7 @@ Same 16 tasks, same model, four runtimes of conch. Every row is a full suite exc
 | + batch a step per turn, stated budget | 16/16 | 20.4 | 594s | 1.78M | multi-command blocks, `--max-steps` in the prompt |
 | + plan blocks, `[changed]`, 6k observation | 16/16 | 16.8 | 381s | 1.58M | run `20261212-161228` |
 | + second sample of the same runtime | 15/16 | 17.3 | 446s | 1.65M | run `20261212-164800` |
+| + policy sandbox (landlock/seccomp), error-line expand, dedup, stale-edit warning | 15/16 | 17.8 | 447s | 1.62M | run `20261212-180758` |
 
 Three things did the work: a turn now carries a whole step instead of one command, the step budget
 is stated up front so the model stops instead of auditing, and the observation cap went from 3k to

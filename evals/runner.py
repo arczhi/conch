@@ -87,16 +87,28 @@ def prepare(tid, dest):
 
 
 def run_conch(dest, prompt, timeout):
-    """Run conch in a container: one bash only, and the sandbox needs namespaces + cgroup."""
+    """Run conch in a plain container: the sandbox is a policy, so no privileges are needed.
+
+    The repo is copied to /work *inside* the container instead of being bind-mounted: Docker
+    Desktop's bind mounts live on a `fakeowner` filesystem where Landlock rules are accepted and
+    then ignore everything, which conch now reports as a fatal sandbox error. On a Linux host a
+    direct `-v dest:/work` works and is faster.
+    """
+    task_file = dest.parent / f"{dest.name}.task.md"
+    task_file.write_text(prompt + PROMPT_TAIL)
+    inner = (
+        "cp -a /host/. /work/ && /conch --work /work --file /task.md "
+        f"--provider deepseek --model {MODEL} --key {KEY} --effort {EFFORT} "
+        f"--max-steps {CONCH_STEPS} --timeout 240 --mem 2048; rc=$?; cp -a /work/. /host/; exit $rc"
+    )
     cmd = [
-        "docker", "run", "--rm", "--privileged", "--cgroupns=host",
+        "docker", "run", "--rm",
         "--platform", os.environ.get("CONCH_PLATFORM", "linux/arm64"),
-        "-v", f"{dest}:/work",
+        "-v", f"{dest}:/host",
+        "-v", f"{task_file}:/task.md:ro",
         "-v", f"{REPO / CONCH_BIN}:/conch:ro",
         CONCH_IMAGE,
-        "/conch", "--work", "/work", "--task", prompt + PROMPT_TAIL,
-        "--provider", "deepseek", "--model", MODEL, "--key", KEY, "--effort", EFFORT,
-        "--max-steps", CONCH_STEPS, "--timeout", "240", "--mem", "2048",
+        "sh", "-c", inner,
     ]
     t0 = time.time()
     r = sh(cmd, timeout=timeout)
@@ -109,6 +121,7 @@ def run_conch(dest, prompt, timeout):
                 break
             except json.JSONDecodeError:
                 continue
+    task_file.unlink(missing_ok=True)
     return {
         "seconds": round(time.time() - t0, 1),
         "steps": summary.get("steps"),

@@ -33,16 +33,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release
-      - name: report cgroup v2 availability (decides whether edge.sh checks pids.max)
+      # The sandbox is a policy (Landlock + seccomp), so the gate runs as an ordinary user.
+      # No sudo, no --privileged: if this needs privileges, the design is wrong.
+      - name: edge cases, unprivileged
+        run: BIN=./target/release/conch ./tests/edge.sh
+      - name: cgroup quota note
         run: |
-          if sudo mkdir -p /sys/fs/cgroup/conch-ci 2>/dev/null &&
-             echo "+memory +pids +cpu" | sudo tee /sys/fs/cgroup/conch-ci/cgroup.subtree_control >/dev/null 2>&1; then
-            echo "cgroup v2 is writable"
-          else
-            echo "::warning::cgroup v2 not writable; pids.max / OOM cases will be skipped"
-          fi
-      - name: edge cases in real cgroup/namespace
-        run: sudo -E env "PATH=$PATH" BIN=./target/release/conch ./tests/edge.sh
+          echo "landlock abi: $(./target/release/conch --work /tmp/ci-probe --probe true 2>&1 | grep -o 'landlock=abi[0-9]*')"
+          echo "::notice::quota cases (pids.max, OOM) are skipped when cgroup v2 is not writable"
 
   evals:
     name: eval tasks self-check

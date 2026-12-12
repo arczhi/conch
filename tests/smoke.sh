@@ -12,10 +12,8 @@ trap 'kill $MOCK 2>/dev/null; rm -rf "$WORK"' EXIT
 sleep 1
 
 SUM=$(mktemp)
-# Without root the namespaces cannot start, so smoke only checks the loop (edge.sh covers isolation under root)
-EXTRA=""
-[ "$(id -u)" != 0 ] && EXTRA="--no-sandbox"
-if ! "$BIN" --provider mock --base-url "http://127.0.0.1:$PORT/v1" --model mock $EXTRA \
+# The sandbox is a policy, not a container: it runs unprivileged, so smoke covers the real thing
+if ! "$BIN" --provider mock --base-url "http://127.0.0.1:$PORT/v1" --model mock \
 	--work "$WORK" --task "write /work/out.txt containing hi" >"$SUM" 2>/tmp/smoke.err; then
 	echo "conch exited non-zero:"; cat "$SUM" /tmp/smoke.err; exit 1
 fi

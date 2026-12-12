@@ -10,7 +10,9 @@ mod sandbox;
 
 use llm::{Llm, Msg};
 use sandbox::{Limits, Output, Sandbox};
+use std::collections::HashMap;
 use std::fs::OpenOptions;
+use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -123,6 +125,7 @@ fn main() {
     let (mut steps, mut tokens, mut done) = (0usize, 0u64, false);
     let system = SYSTEM.replace("{steps}", &max_steps.to_string());
     let mut msgs = vec![Msg::user(task)];
+    let mut seen: HashMap<u64, usize> = HashMap::new();
 
     while steps < max_steps {
         steps += 1;
@@ -169,7 +172,25 @@ fn main() {
                         break;
                     }
                 }
-                let obs = render(&ran, blocks.len() - ran.len());
+                let mut obs = render(&ran, blocks.len() - ran.len(), &work);
+                if ran.len() == blocks.len() {
+                    if let Some((cmd, out)) = ran.last() {
+                        // An edit that ran but changed nothing reads like success. Say it out loud,
+                        // or the model spends two turns verifying a change nobody made.
+                        if out.exit == 0 && looks_like_edit(cmd) && obs.contains("[changed]\nnothing") {
+                            obs.push_str("\nno file changed: that edit did not apply (wrong pattern or path?)\n");
+                        }
+                    }
+                }
+                // The same observation twice means the last command taught nothing: say so in eight
+                // words instead of paying for the same six thousand characters again.
+                let h = hash(&obs);
+                let obs = match seen.insert(h, steps) {
+                    Some(prev) => {
+                        format!("(step {steps} is byte-identical to step {prev}: nothing new. Change the command.)")
+                    }
+                    None => obs,
+                };
                 msgs.push(Msg::user(format!("Observation (step {steps}/{max_steps}):\n{obs}")));
             }
             None => msgs.push(Msg::user(format!(
@@ -217,8 +238,8 @@ fn parse(reply: &str) -> Option<Action> {
 /// exactly like a successful edit otherwise, and the model then "verifies" a change nobody made.
 const CHANGED: &str = r#"
 if git rev-parse --git-dir >/dev/null 2>&1; then
-  s=$(git diff --stat -- . 2>/dev/null | tail -6)
-  [ -n "$s" ] && printf '\n[changed]\n%s\n' "$s"
+  s=$( { git diff --stat -- . 2>/dev/null; git ls-files --others --exclude-standard | sed 's/^/?? /'; } | tail -6)
+  printf '\n[changed]\n%s\n' "${s:-nothing}"
 fi
 "#;
 
@@ -250,7 +271,9 @@ fn open_sandbox(work: &Path, no_sandbox: bool) -> Option<Sandbox> {
         eprintln!("warning: --no-sandbox, commands run unprotected on the current filesystem");
         return None;
     }
-    Some(Sandbox::new(work).unwrap_or_else(|e| die(&e.to_string())))
+    let sb = Sandbox::new(work).unwrap_or_else(|e| die(&e.to_string()));
+    eprintln!("{}", sb.caps); // one honest line: what this machine actually enforces
+    Some(sb)
 }
 
 /// Run one command and print a structured result. CI and the edge-case script use only this.
@@ -273,7 +296,7 @@ const OBS_CHARS: usize = 6000;
 /// One section per block that ran, plus a note about the blocks the failure skipped. The commands
 /// are echoed back as one clipped line each: they are the model's own words, so the only thing it
 /// needs is the anchor that says which section is which.
-fn render(ran: &[(String, Output)], skipped: usize) -> String {
+fn render(ran: &[(String, Output)], skipped: usize, work: &Path) -> String {
     let total = ran.len() + skipped;
     let share = (OBS_CHARS / ran.len().max(1)).max(400);
     let mut s = String::new();
@@ -291,11 +314,73 @@ fn render(ran: &[(String, Output)], skipped: usize) -> String {
         let body = if out.timed_out { format!("(killed by cgroup.kill on timeout)\n{body}") } else { body };
         // A failure is the only section the model has to act on, so it gets the room.
         s.push_str(&truncate(&body, if out.exit != 0 { share * 2 } else { share }));
+        if out.exit != 0 {
+            s.push_str(&context(&body, work)); // the traceback already named the line
+        }
     }
     if skipped > 0 {
         s.push_str(&format!("plan stopped at the failing block: {skipped} of {total} blocks not run\n"));
     }
     s
+}
+
+/// The compiler or the traceback already said where it broke. Open that window here instead of
+/// letting the model spend a whole round trip on `sed -n '40,60p' file`.
+fn context(text: &str, work: &Path) -> String {
+    let text = text.replace("\", line ", ":"); // python: File "x.py", line 12 -> x.py:12
+    let mut out = String::new();
+    let mut shown = 0;
+    for tok in text.split_whitespace() {
+        if shown == 2 {
+            break;
+        }
+        let Some((path, line)) = at_line(tok) else { continue };
+        let p = if path.starts_with('/') { PathBuf::from(&path) } else { work.join(&path) };
+        let Ok(p) = p.canonicalize() else { continue };
+        if !p.starts_with(work) {
+            continue; // never read outside the work dir, however convincing the error looks
+        }
+        let Ok(src) = std::fs::read_to_string(&p) else { continue };
+        let lines: Vec<&str> = src.lines().collect();
+        let from = line.saturating_sub(9).max(1);
+        let to = (line + 8).min(lines.len());
+        if to < from {
+            continue;
+        }
+        out.push_str(&format!("\n--- {}:{line} ---\n", p.strip_prefix(work).unwrap_or(&p).display()));
+        for n in from..=to {
+            out.push_str(&format!("{n:>5}| {}\n", lines[n - 1]));
+        }
+        shown += 1;
+    }
+    out
+}
+
+/// `x.py:12`, `x.py:12:5`, `foo.c:12:3: error:` — pull the path and the line out of any of them.
+fn at_line(tok: &str) -> Option<(String, usize)> {
+    let t = tok.trim_matches(|c: char| !(c.is_alphanumeric() || "/._-".contains(c)));
+    let parts: Vec<&str> = t.split(':').collect();
+    for (i, p) in parts.iter().enumerate().skip(1) {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let path = parts[..i].join(":");
+        if path.contains('.') || path.contains('/') {
+            return p.parse().ok().map(|n| (path, n));
+        }
+    }
+    None
+}
+
+/// Does this command intend to write a file? Used only to call out a write that did nothing.
+fn looks_like_edit(cmd: &str) -> bool {
+    ["sed -i", "tee ", ">>", " > ", "cat >", "patch ", "mv ", "cp ", "rm ", "mkdir "].iter().any(|m| cmd.contains(m))
+}
+
+fn hash(s: &str) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
 }
 
 /// Keep the head and the tail, drop the middle: context comes first, the failure usually last.
@@ -386,9 +471,42 @@ mod tests {
                 Output { stdout: String::new(), stderr: "sed: no such file".into(), exit: 2, timed_out: false },
             ),
         ];
-        let out = render(&ran, 1);
+        let out = render(&ran, 1, Path::new("/nonexistent"));
         assert!(out.starts_with("[1/3] exit=0  grep -n tax a.py\n7:tax\n"), "{out}");
         assert!(out.contains("[2/3] exit=2  sed -i s/x/y/ a.py"), "{out}");
         assert!(out.ends_with("plan stopped at the failing block: 1 of 3 blocks not run\n"), "{out}");
+    }
+
+    #[test]
+    fn reads_a_location_out_of_any_error_format() {
+        let at = |s: &str| at_line(s);
+        assert_eq!(at("x.py:12:5"), Some(("x.py".into(), 12)), "python and node");
+        assert_eq!(at("(/work/a.js:7)"), Some(("/work/a.js".into(), 7)), "node stack frame");
+        assert_eq!(at("foo.c:12:3:"), Some(("foo.c".into(), 12)), "gcc");
+        assert_eq!(at("src/main.rs:40"), Some(("src/main.rs".into(), 40)), "rustc, after the -->");
+        assert_eq!(at("main.go:9"), Some(("main.go".into(), 9)), "go");
+        assert_eq!(at("12:30"), None, "a time is not a location");
+        assert_eq!(at("error:"), None);
+    }
+
+    #[test]
+    fn opens_the_named_window_and_nothing_outside_work() {
+        let work = std::env::temp_dir().join(format!("conch-ctx-{}", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("a.py"), "1\n2\n3\n4\n").unwrap();
+        let text = "Traceback (most recent call last):\n  File \"a.py\", line 3, in f\nZeroDivisionError";
+        let got = context(text, &work);
+        assert!(got.contains("--- a.py:3 ---"), "{got}");
+        assert!(got.contains("3| 3"), "{got}");
+        assert_eq!(context("File \"/etc/passwd\", line 1", &work), "", "outside work is refused");
+        std::fs::remove_dir_all(&work).ok();
+    }
+
+    #[test]
+    fn an_edit_that_writes_nothing_is_worth_flagging() {
+        assert!(looks_like_edit("sed -i 's/a/b/' x.py"));
+        assert!(looks_like_edit("printf x > out.txt"));
+        assert!(!looks_like_edit("cat x.py"));
+        assert!(!looks_like_edit("python3 test.py"));
     }
 }

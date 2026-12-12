@@ -9,7 +9,7 @@ Licensed under Apache 2.0.
 ## Quick start
 
 ```bash
-# needs Linux + root (cgroup v2). For Docker, see below.
+# needs Linux 5.13+ (Landlock) and Rust. No root: that is the point. See Docker below.
 cargo build --release
 export DEEPSEEK_API_KEY=sk-...
 ./target/release/conch --task "count the lines of every .log under /work and write summary.txt"
@@ -37,30 +37,41 @@ Keys come from the environment (`DEEPSEEK_API_KEY` and friends) and **never ente
 
 ## What the sandbox does
 
-One turn = one throwaway namespace + one cgroup.
+One turn = one policy installed in a forked child. No namespaces, no root, no image.
 
-- **cgroup v2**: `memory.max`, `pids.max`, `cpu.max`, `memory.oom.group=1`; a timeout kills the whole group in one shot via `cgroup.kill`, so `sleep 999 &` does not survive
-- **namespaces**: mount / pid / net / uts / ipc all isolated; `pivot_root` swaps in a minimal root with `/bin /lib /usr /etc` bind-mounted read-only
-- **no network**: the child sits in its own net ns with a single down `lo`
-- **read-only root, `/work` the only writable place**: host paths, `/Users`, `/home` are all invisible
+- **Landlock**: `/usr /bin /sbin /lib /lib64 /etc /proc /sys /dev` are readable and executable, the work dir and `/tmp` are read-write, and everything else answers `EACCES`. The model can read the system it needs to build against, and cannot write a byte outside the work dir.
+- **seccomp**: 21 syscalls are refused with `EPERM` — `mount`, `umount2`, `pivot_root`, `setns`, `unshare`, `bpf`, `ptrace`, `process_vm_readv/writev`, `keyctl`, `add_key`, `request_key`, `perf_event_open`, `userfaultfd`, `init_module`, `finit_module`, `delete_module`, `kexec_load`, `chroot`, `open_by_handle_at`, `reboot` — and `socket(AF_INET/AF_INET6/AF_PACKET)` returns `EACCES`. That socket rule is the whole network fence: no netns, no iptables, still no route out. `AF_UNIX` keeps working, so local IPC and `socketpair` are unaffected.
+- **no_new_privs**, so nothing in the tree can gain a privilege by exec.
+- **cgroup v2** when the machine lets us write it: `memory.max`, `pids.max`, `cpu.max`, `memory.oom.group=1`, and `cgroup.kill` on timeout so `sleep 999 &` does not survive. `RLIMIT_AS`/`RLIMIT_CPU` plus `setsid`/`kill(-pgid)` are the floor underneath.
+- **no uid change**: the command runs as whoever started conch. The policy, not the uid, is the boundary. (Dropping to `nobody` sounds safer and is a trap: a bind-mounted repo is often world-writable with root-owned files, so the model could create files and not edit them.)
 
-The cost, stated plainly: no seccomp (arbitrary shell semantics need syscalls), so the boundary is namespace + cgroup + no network. `--no-sandbox` is for debugging only and protects nothing.
+What it costs, stated plainly: a denied path answers `EACCES` instead of `ENOENT`, `ps` still sees host PIDs, and `/tmp` is shared scratch. What it buys: no root, no image, no namespace setup — it starts in microseconds instead of milliseconds, runs in unprivileged CI, and reports one honest line before the first command:
 
-**cgroup is best effort**: nested containers, non-delegated CI and Docker Desktop all refuse quota writes. conch then prints one warning and falls back to `RLIMIT_AS`/`RLIMIT_CPU` plus `kill(-pgid)` on the setsid'd group. Isolation (namespaces, read-only root, no network) is unaffected; only `pids.max` (fork bombs) and whole-group OOM reaping lose their hard guarantee. `tests/edge.sh` detects this and marks those cases skipped rather than faking a pass.
+```
+sandbox: landlock=abi8 seccomp=on cgroup=off (rlimits only)
+```
+
+That line is the contract: whatever the machine refuses to give, it says so instead of pretending. Compare with Docker, which is namespace + cgroup + 12 capabilities + 44 blocked syscalls + AppArmor; conch keeps the policy layer and drops the container. It is not a boundary against a hostile root process. It is a boundary against a model's shell.
+
+**cgroup is best effort**: nested containers, non-delegated CI and Docker Desktop refuse quota writes. conch then prints that fact in the line above and falls back to `RLIMIT_AS`/`RLIMIT_CPU` and process-group cleanup. Landlock and seccomp are unaffected; only `pids.max` (fork bombs) and whole-group OOM reaping lose their hard guarantee. `tests/edge.sh` marks those cases skipped rather than faking a pass.
+
+**A work dir on a foreign filesystem cannot be confined.** Docker Desktop's bind mounts are a `fakeowner` filesystem that accepts Landlock rules and then ignores them, so the policy would look installed and deny the work dir itself. conch checks its own work dir right after applying the policy and exits `125` with a message instead of letting every command fail mysteriously. Copy the repo into the container (that is what `evals/runner.py` does) or use a bind mount on a Linux host.
+
+Note for running conch *inside* a container: `seccomp` and `landlock` syscalls must be reachable, so the outer container may need `--security-opt seccomp=unconfined`. Docker's default profile blocks neither in practice, and `tests/edge.sh` asserts both are live before it tests anything else.
 
 ## Architecture
 
 ```
-main.rs      loop: request → parse ```bash → run → paste back      ~270 lines
+main.rs      loop: request → parse ```bash → run → paste back      ~330 lines
 llm.rs       provider table + two wire formats + retry             ~150 lines
-sandbox.rs   cgroup / namespace / pivot_root / timeout             ~370 lines
+sandbox.rs   landlock + seccomp + cgroup + timeout                 ~290 lines
 ```
 
 Execution path (debug along this chain):
 
 ```
 task → LLM → parse(```bash | DONE) → sandbox.run
-     → cgroup quotas → spawn conch __enter → unshare → pivot_root → sh -c
+     → cgroup quotas → spawn conch __enter → landlock + seccomp + no_new_privs → sh -c
      → capture stdout/stderr → trace.jsonl → feed back → next turn
 ```
 
@@ -70,15 +81,15 @@ Every step is appended to `trace.jsonl` (next to the work dir, unreachable from 
 
 ## Running in Docker
 
-Whether quotas work depends on the cgroup view the container gets:
+No flags are needed to be *correct*; the flags only decide whether quota files are writable:
 
 ```bash
-# real quotas (pids.max / memory.max writable): the container sees the host cgroup tree
-docker run --rm --privileged --cgroupns=host -v "$PWD":/app -w /app \
+# plain container: landlock + seccomp + no_new_privs are all active, cgroup quotas are not
+docker run --rm -v "$PWD":/app -w /app \
   alpine:latest sh -c 'apk add --no-cache bash procps libgcc; BIN=/app/target/release/conch bash /app/tests/edge.sh'
 
-# with the default --cgroupns=private no controllers are delegated, so it degrades to rlimits
-# and edge.sh marks the pids cases skipped
+# add these two if you also want pids.max / memory.max to be enforced
+docker run --rm --privileged --cgroupns=host -v "$PWD":/app -w /app ...
 ```
 
 ## Tests and CI
@@ -88,7 +99,7 @@ make ci      # = fmt + clippy + test + build + smoke + edge
 ```
 
 On macOS `make ci` stops at `cargo clippy`: the sandbox is built on Linux-only libc symbols
-(`unshare`, `mount`, `pivot_root`), so the whole gate only runs on Linux. Locally, run it inside
+(`landlock_*`, `seccomp`, `SYS_*`), so the whole gate only runs on Linux. Locally, run it inside
 the build container instead:
 
 ```bash
@@ -96,11 +107,11 @@ docker run --rm -v "$PWD":/app -w /app \
   rust:1-alpine sh -c 'apk add --no-cache musl-dev gcc bash python3 && make ci'
 ```
 
-- `cargo test`: unit tests for the parser, truncation and the itoa helper
-- `tests/smoke.sh`: boots a mock OpenAI-compatible server and runs the whole loop, **no key needed** (falls back to `--no-sandbox` when not root, still exercising the loop)
-- `tests/edge.sh`: 29 real sandbox edge cases (read-only root, invisible host, no NIC and no default route, PID 1, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...)
+- `cargo test`: 13 unit tests — parser, truncation, error-location reader, seccomp program shape
+- `tests/smoke.sh`: boots a mock OpenAI-compatible server and runs the whole loop, **no key needed**, sandbox on
+- `tests/edge.sh`: 31 sandbox edge cases (write denied outside work, `Seccomp: 2`, no `AF_INET`, no `chroot`, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...), all of them passing **without root**
 
-GitHub Actions runs three jobs: `check` (fmt/clippy/test/smoke), `sandbox` (edge under sudo) and `evals` (the task suite self-check). All three must be green before a merge. The `sandbox` job probes cgroup v2 availability first and warns when it is not writable — cases like `pids.max` only mean something on real Linux with delegatable cgroups.
+GitHub Actions runs three jobs: `check` (fmt/clippy/test/smoke), `sandbox` (edge, unprivileged) and `evals` (the task suite self-check). All three must be green before a merge. The `sandbox` job probes `landlock` and `cgroup` availability first and prints what it found — cases like `pids.max` only mean something on real Linux with delegatable cgroups.
 
 ## Head-to-head evals against pi
 
@@ -112,6 +123,6 @@ DEEPSEEK_API_KEY=sk-... make eval                        # 16 tasks per agent, 6
 python3 evals/tools/report.py                            # render the comparison table
 ```
 
-Latest result (see `evals/REPORT.md`): conch costs **2.5x fewer tokens** than pi (1.65M vs 4.25M over 16 tasks) at the same wall clock (446s vs 440s), while pi still needs 1.4x fewer steps (12.5 vs 17.3). One C++ task (16-cpp-stock-atomic) is the only repeat failure. Against the first version of this runtime - one command per turn, 3k observation, no stated budget - conch went from 30.9 steps / 798s / 4.31M tokens to 17.3 / 446s / 1.65M. The step gap that remains is tool granularity: with only bash, a read is a round trip.
+Latest result (see `evals/REPORT.md`): conch costs **2.2x fewer tokens** than pi (1.62M vs 3.65M over 16 tasks) and pays ~1.2x the wall clock (447s vs 376s), while pi still needs 1.5x fewer steps (11.9 vs 17.8). One C++ task (16-cpp-stock-atomic) is the only repeat failure. Against the first version of this runtime - one command per turn, 3k observation, no stated budget - conch went from 30.9 steps / 798s / 4.31M tokens to 17.3 / 446s / 1.65M. The step gap that remains is tool granularity: with only bash, a read is a round trip.
 
 Intermediate runs (`evals/runs/`) stay out of the repo; `evals/tasks/` and the fixture are committed, and the `evals` CI job uses `check_tasks.py` to prove "patch applies, buggy code goes red, clean code goes green".
