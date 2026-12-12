@@ -188,3 +188,16 @@ Accuracy is capped at 16/16 per side, so the tie on correctness is the ceiling, 
 Against the first version of this runtime - one command per turn, 3k observation, no stated budget, no cold start - conch went from 30.9 steps per task, 798s and 4.31M tokens for the suite to 8.8, 238s and 0.95M.
 
 Intermediate runs (`evals/runs/`) stay out of the repo; `evals/tasks/` and the fixture are committed, and the `evals` CI job uses `check_tasks.py` to prove "patch applies, buggy code goes red, clean code goes green".
+
+## SWE-bench Verified
+
+The same agent, on real issues instead of the fixture: 13 instances of `princeton-nlp/SWE-bench_Verified`, official per-instance images, `deepseek-flash` at medium effort, no step cap.
+
+**12 / 13 resolved (92%).** Median 13 steps, 85k tokens, 40s of agent time per instance. The single miss (`pytest-dev__pytest-10356`) applied cleanly and broke nothing, but its `FAIL_TO_PASS` test still failed.
+
+```bash
+DEEPSEEK_API_KEY=sk-... python3 evals/swebench/run.py --instances pytest-dev__pytest-7432
+python3 evals/swebench/summarize.py 20261213-pilot 20261213-pilot2
+```
+
+`evals/swebench/run.py` runs conch inside each instance's image, takes its `git diff` as the patch, then replays that patch on a clean checkout together with the instance's own test patch and runs the listed tests. `evals/swebench/REPORT.md` has the table, the grading rules and the caveats — 13 of 500 instances, pytest-shaped repos only, and every step under amd64 emulation, which makes the wall-clock numbers pessimistic rather than flattering.

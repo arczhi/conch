@@ -13,6 +13,10 @@ evals/fixtures/meridian/services/barcode-c/test_barcode
 evals/fixtures/meridian/services/stock-cpp/test_stock
 evals/runs/
 
+# SWE-bench run directories and the docker hub name cache
+evals/swebench/runs/
+evals/swebench/images.json
+
 # the pi config holding a real key stays out of the repo; see models.example.json
 evals/.pi-agent/models.json
 evals/.pi-agent/sessions/
