@@ -87,6 +87,15 @@ docker run --rm --privileged --cgroupns=host -v "$PWD":/app -w /app \
 make ci      # = fmt + clippy + test + build + smoke + edge
 ```
 
+On macOS `make ci` stops at `cargo clippy`: the sandbox is built on Linux-only libc symbols
+(`unshare`, `mount`, `pivot_root`), so the whole gate only runs on Linux. Locally, run it inside
+the build container instead:
+
+```bash
+docker run --rm -v "$PWD":/app -w /app -e CARGO_TARGET_DIR=/app/target-arm64 \
+  rust:1-alpine sh -c 'apk add --no-cache musl-dev gcc bash python3 && make ci'
+```
+
 - `cargo test`: unit tests for the parser, truncation and the itoa helper
 - `tests/smoke.sh`: boots a mock OpenAI-compatible server and runs the whole loop, **no key needed** (falls back to `--no-sandbox` when not root, still exercising the loop)
 - `tests/edge.sh`: 29 real sandbox edge cases (read-only root, invisible host, no NIC and no default route, PID 1, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...)
