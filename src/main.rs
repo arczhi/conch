@@ -58,7 +58,7 @@ Environment:
 const USAGE: &str = "\
 conch — a minimal shell agent runtime
 
-  conch --task \"count the lines under /work\"          # task on the command line
+  conch --task \"count the lines of every .log here\"    # task on the command line
   conch --file evals/tasks/01-rounding/task.md         # task from a file
 
 Options
@@ -67,7 +67,7 @@ Options
   --effort <level>   reasoning effort: off/minimal/low/medium/high/max
   --base-url <url>   any OpenAI-compatible endpoint (self-hosted vllm, one-api, ...)
   --key <sk-...>     defaults to $DEEPSEEK_API_KEY and friends
-  --work <dir>       host dir mounted as /work in the sandbox, default ./work
+  --work <dir>       the directory the model works in, default ./work
   --max-steps <n>    default 0 = no cap; a positive number is a hard budget
   --timeout <secs>   per-command timeout, default 120
   --mem <MB>         memory cap, default 512
