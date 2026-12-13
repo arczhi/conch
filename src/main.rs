@@ -7,6 +7,7 @@
 
 mod llm;
 mod sandbox;
+mod tui;
 
 use llm::{Llm, Msg};
 use sandbox::{Limits, Output, Sandbox};
@@ -255,18 +256,21 @@ impl Agent<'_> {
                         let last = i + 1 == blocks.len();
                         let out = exec(self.sandbox.as_ref(), self.work, block, self.limits, last);
                         eprintln!(
-                            "[{steps}] {}/{} exit={}{} {:?}",
-                            i + 1,
-                            blocks.len(),
-                            out.exit,
-                            if out.timed_out { " TIMEOUT" } else { "" },
-                            block.lines().next().unwrap_or("")
+                            "{}",
+                            tui::dim(&format!(
+                                "[{steps}] {}/{} exit={}{} {:?}",
+                                i + 1,
+                                blocks.len(),
+                                out.exit,
+                                if out.timed_out { " TIMEOUT" } else { "" },
+                                block.lines().next().unwrap_or("")
+                            ))
                         );
                         if self.echo {
-                            println!("$ {}", block.lines().next().unwrap_or(""));
+                            println!("{} {}", tui::cyan("$"), tui::bold(block.lines().next().unwrap_or("")));
                             let body = format!("{}{}", out.stdout, out.stderr);
                             if !body.trim().is_empty() {
-                                println!("{}", truncate(&body, 1500).trim_end());
+                                println!("{}", gutter(truncate(&body, 1500).trim_end()));
                             }
                         }
                         if let Some(f) = self.trace.as_mut() {
@@ -332,19 +336,23 @@ impl Agent<'_> {
 
 /// Interactive mode: a line in, a plan out, on one work directory.
 fn repl(agent: &mut Agent) {
-    use std::io::{BufRead, Write};
     agent.echo = true;
-    println!("conch · {} · {}", agent.llm.model, agent.work.display());
-    println!("a task per line; /exit to leave");
-    let mut stdin = std::io::stdin().lock();
+    tui::init();
+    println!("{} {}", tui::bold("conch"), tui::dim(&format!("· {} · {}", agent.llm.model, agent.work.display())));
+    println!(
+        "{}",
+        tui::dim(if tui::tty() {
+            "one task per line · /exit to leave · ↑↓ history"
+        } else {
+            "a task per line; /exit to leave"
+        })
+    );
+    let mut ed = tui::Editor::new();
     loop {
-        print!("› ");
-        let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
-            println!();
-            return;
-        }
+        let line = match ed.read("› ") {
+            Ok(Some(l)) => l,
+            _ => return,
+        };
         let task = line.trim();
         if task.is_empty() {
             continue;
@@ -352,16 +360,24 @@ fn repl(agent: &mut Agent) {
         if matches!(task, "/exit" | "/quit" | "exit" | "quit") {
             return;
         }
+        let started = Instant::now();
         let (done, steps, tokens) = agent.drive(task);
+        let secs = started.elapsed().as_secs_f64();
+        let head = if done { tui::green("✓ done") } else { tui::red("■ stopped") };
+        // Tokens are billed, not unique: every step resends the whole history, so the number that
+        // tells the truth about cost is the sum, and the per-step average is what it grows from.
+        let per = tui::human(if steps > 0 { tokens / steps as u64 } else { 0 });
         println!(
-            "{}",
-            if done {
-                format!("done · {steps} steps · {tokens} tokens")
-            } else {
-                format!("stopped · {steps} steps · {tokens} tokens")
-            }
+            "{} {}",
+            head,
+            tui::dim(&format!("· {steps} steps · {} tokens ({per}/step) · {secs:.1}s", tui::human(tokens)))
         );
     }
+}
+
+/// Indent one block of command output behind a dim bar, the way a shell marks a continuation.
+fn gutter(s: &str) -> String {
+    s.lines().map(|l| format!("{} {l}", tui::dim("│"))).collect::<Vec<_>>().join("\n")
 }
 
 /// One turn allows exactly one action: run the bash of that turn, or declare done.
