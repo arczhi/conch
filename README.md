@@ -56,6 +56,8 @@ The prompt runs the same `drive()` as `--task`, on the same conversation, so a f
 
 The input line edits like a shell: arrows, Home/End, Ctrl-A/E/U/K/W, Ctrl-C to drop the line, Ctrl-D or `/exit` to leave, and up/down through what you typed before. Colour and editing switch themselves off when stdin or stdout is not a terminal, so pipes, CI logs and the smoke test see plain text.
 
+What the model says around its commands is printed too, dimmed above the `$` lines: that is where it explains a finding, or says why it stopped. A reply with no bash block gets one reminder and then ends the run, so a question answered in words costs one step instead of a loop.
+
 The token count is the bill, not the size of the conversation: every step resends the whole history, so the sum is what a run costs and the per-step figure is what it grows from.
 
 Each turn the model replies with bash - usually one ```bash block, but a reply may carry several, and they run in order as one plan that stops at the first failure, so a speculative patch-then-check cycle costs one turn. Every observation is capped at 12k for a failure and 6k otherwise, and ends with `[changed]` - the patch itself, `git diff -U2`, so a silent no-op edit cannot pass for a fix and the model never has to re-read what it just wrote. Before turn one the runtime hands over the file list, a symbol map and the result of the project's own check; after any edit it re-runs that check if it was failing, and ends the run when it goes green. `--max-steps` defaults to 0, no cap: the model stops when it believes it is done, exactly like pi, and the only bound is the per-command timeout and whatever the caller puts around the run. A positive number turns it into a hard budget stated in the prompt.

@@ -228,7 +228,7 @@ impl Agent<'_> {
             let o = exec(self.sandbox.as_ref(), self.work, &c, self.limits, false);
             (o.exit != 0).then_some(c)
         });
-        let (mut steps, mut tokens, mut done) = (0usize, 0u64, false);
+        let (mut steps, mut tokens, mut done, mut quiet) = (0usize, 0u64, false, 0usize);
         let mut seen: HashMap<u64, usize> = HashMap::new();
 
         while self.max_steps == 0 || steps < self.max_steps {
@@ -242,6 +242,13 @@ impl Agent<'_> {
             };
             tokens += t;
             self.msgs.push(Msg::assistant(reply.clone()));
+            // The model talks around its commands. That text is the only place it can say why it
+            // stopped or what it found, so print it instead of throwing it away.
+            if self.echo {
+                if let Some(said) = prose(&reply) {
+                    println!("{}", tui::dim(&said));
+                }
+            }
 
             match parse(&reply) {
                 Some(Action::Done) => {
@@ -249,6 +256,7 @@ impl Agent<'_> {
                     break;
                 }
                 Some(Action::Run(blocks)) => {
+                    quiet = 0;
                     // Run the plan block by block, stop at the first failure, and hand every result
                     // back at once: that is what makes a read-patch-check cycle cost one turn.
                     let mut ran: Vec<(String, Output)> = Vec::new();
@@ -325,9 +333,16 @@ impl Agent<'_> {
                     let head = if cap == 0 { format!("step {steps}") } else { format!("step {steps}/{cap}") };
                     self.msgs.push(Msg::user(format!("Observation ({head}):\n{obs}")));
                 }
-                None => self.msgs.push(Msg::user(format!(
-                    "No ```bash block found (step {steps}). Reply with bash, or DONE when finished.",
-                ))),
+                None => {
+                    // One reminder, then the floor: a model that answers in prose twice is talking
+                    // to the user, and a run that keeps asking for bash only burns steps.
+                    quiet += 1;
+                    if quiet > 1 {
+                        break;
+                    }
+                    self.msgs
+                        .push(Msg::user("No ```bash block found. Reply with bash, or DONE when finished.".to_string()));
+                }
             }
         }
         (done, steps, tokens)
@@ -409,6 +424,28 @@ fn check_cmd(work: &Path) -> Option<String> {
         return None;
     };
     Some(pick.to_string())
+}
+
+/// What the model said around the bash: the fences and a bare DONE are not speech.
+fn prose(reply: &str) -> Option<String> {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut fenced = false;
+    for line in reply.lines() {
+        if line.trim_start().starts_with("```") {
+            fenced = !fenced;
+            continue;
+        }
+        if fenced {
+            continue;
+        }
+        let t = line.trim();
+        if !t.is_empty() && t != "DONE" && t != "DONE." {
+            kept.push(t);
+        }
+    }
+    let said = kept.join("\n");
+    let said = said.trim();
+    (!said.is_empty()).then(|| truncate(said, 1200))
 }
 
 /// Every block of the reply is one step of the plan, kept separate so the runtime can stop the
@@ -698,6 +735,14 @@ mod tests {
     fn prose_without_action_is_none() {
         assert_eq!(action("I think we should read the file first."), None);
         assert_eq!(action("```bash\n```"), None, "an empty block is not an action");
+    }
+
+    #[test]
+    fn prose_keeps_speech_and_drops_the_bash() {
+        let r = "The test is failing on a missing import.\n\n```bash\npython -m pytest -q\n```\n";
+        assert_eq!(prose(r).as_deref(), Some("The test is failing on a missing import."));
+        assert_eq!(prose("DONE"), None);
+        assert_eq!(prose("```bash\nls\n```"), None);
     }
 
     #[test]
