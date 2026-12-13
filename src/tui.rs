@@ -4,15 +4,36 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 static TTY: AtomicBool = AtomicBool::new(false);
 static COLOR: AtomicBool = AtomicBool::new(false);
 
 pub fn init() {
     let tty = unsafe { libc::isatty(0) == 1 && libc::isatty(1) == 1 };
+    // A panic with `panic = "abort"` would otherwise leave the tty in raw mode and take the
+    // whole window with it. Put the tty back and say what happened, in that order.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore();
+        let _ = writeln!(io::stderr(), "\r\nconch: internal error: {info}");
+        default(info);
+    }));
     let plain = std::env::var_os("NO_COLOR").is_some() || std::env::var("TERM").map(|t| t == "dumb").unwrap_or(false);
     TTY.store(tty, Ordering::Relaxed);
     COLOR.store(tty && !plain, Ordering::Relaxed);
+}
+
+/// A line of output. `println!` panics when the write fails, and the write fails exactly when the
+/// window went away: a closed terminal must not turn into an abort.
+pub fn say(s: &str) {
+    let _ = io::stdout().write_all(format!("{s}\n").as_bytes());
+    let _ = io::stdout().flush();
+}
+
+fn out(s: &str) {
+    let _ = io::stdout().write_all(s.as_bytes());
+    let _ = io::stdout().flush();
 }
 
 pub fn tty() -> bool {
@@ -75,6 +96,19 @@ pub fn human(n: u64) -> String {
     }
 }
 
+/// The tty settings to go back to, kept where the panic hook can reach them.
+static SAVED: Mutex<Option<libc::termios>> = Mutex::new(None);
+
+fn restore() {
+    if let Ok(g) = SAVED.lock() {
+        if let Some(t) = *g {
+            unsafe {
+                libc::tcsetattr(0, libc::TCSANOW, &t);
+            }
+        }
+    }
+}
+
 /// tcgetattr/tcsetattr around a read loop, restored even if the process unwinds.
 struct Raw {
     old: libc::termios,
@@ -95,6 +129,9 @@ impl Raw {
             if libc::tcsetattr(0, libc::TCSADRAIN, &t) != 0 {
                 return None;
             }
+            if let Ok(mut g) = SAVED.lock() {
+                *g = Some(old);
+            }
             Some(Raw { old })
         }
     }
@@ -104,6 +141,9 @@ impl Drop for Raw {
     fn drop(&mut self) {
         unsafe {
             libc::tcsetattr(0, libc::TCSADRAIN, &self.old);
+        }
+        if let Ok(mut g) = SAVED.lock() {
+            *g = None;
         }
     }
 }
@@ -205,7 +245,8 @@ impl Editor {
                     at = i;
                 }
                 12 => {
-                    print!("\x1b[2J\x1b[H");
+                    out("\x1b[2J\x1b[H");
+                    paint.rows = 0; // the screen is blank, so nothing above to wipe
                 }
                 27 => {
                     // ESC [ A/B/C/D/H/F, and nothing else worth handling.
@@ -213,12 +254,16 @@ impl Editor {
                     if a != b'[' && a != b'O' {
                         continue;
                     }
-                    if c.is_ascii_digit() {
-                        // 200~ / 201~ bracket a paste: the text itself arrives as ordinary bytes.
-                        while let Some(x) = getc()? {
-                            if x == b'~' {
-                                break;
-                            }
+                    if c.is_ascii_digit() || c == b'[' {
+                        // A CSI with parameters: `ESC [ 2 0 0 ~` brackets a paste, `ESC [ 1 ; 5 C`
+                        // is a modified arrow, `ESC [ 3 ~` is Delete. Read to the final byte, then
+                        // decide: anything unknown is dropped, never left to be typed as text.
+                        let mut last = c;
+                        while last.is_ascii_digit() || last == b';' {
+                            last = match getc()? {
+                                Some(x) => x,
+                                None => return Ok(None),
+                            };
                         }
                         continue;
                     }
@@ -251,6 +296,10 @@ impl Editor {
                         _ => continue,
                     }
                 }
+                // Every control byte that means something is handled above. The rest (XOFF, DEL
+                // variants, whatever an IME or a pasted escape leaves behind) is not text: sending
+                // 0x13 back out to the terminal stops its output, which looks exactly like a hang.
+                b if b < 0x20 => continue,
                 _ => match decode(b)? {
                     Some(c) => {
                         buf.insert(at, c);
@@ -264,8 +313,7 @@ impl Editor {
     }
 
     fn plain(&mut self, prompt: &str) -> io::Result<Option<String>> {
-        print!("{prompt}");
-        io::stdout().flush()?;
+        out(prompt);
         let mut line = String::new();
         if io::stdin().read_line(&mut line)? == 0 {
             return Ok(None);
@@ -276,8 +324,7 @@ impl Editor {
 
 /// Leave the edited line behind, at column zero of the next row.
 fn eol(paint: &mut Draw) {
-    print!("\r\n");
-    let _ = io::stdout().flush();
+    out("\r\n");
     paint.rows = 0;
 }
 

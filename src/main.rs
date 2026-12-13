@@ -165,9 +165,8 @@ fn main() {
 
     let started = Instant::now();
     let (done, steps, tokens) = agent.drive(&first);
-    println!(
-        "{}",
-        serde_json::json!({
+    tui::say(
+        &serde_json::json!({
             "done": done,
             "steps": steps,
             "tokens": tokens,
@@ -175,6 +174,7 @@ fn main() {
             "model": llm.model,
             "trace": trace_path.display().to_string(),
         })
+        .to_string(),
     );
     std::process::exit(if done { 0 } else { 1 });
 }
@@ -254,7 +254,7 @@ impl Agent<'_> {
             // stopped or what it found, so print it instead of throwing it away.
             if self.echo {
                 if let Some(said) = prose(&reply) {
-                    println!("{}", tui::dim(&said));
+                    tui::say(&tui::dim(&said));
                 }
             }
 
@@ -283,10 +283,11 @@ impl Agent<'_> {
                             ))
                         );
                         if self.echo {
-                            println!("{} {}", tui::cyan("$"), tui::bold(block.lines().next().unwrap_or("")));
+                            let head = cell(block.lines().next().unwrap_or(""), 100);
+                            tui::say(&format!("{} {}", tui::cyan("$"), tui::bold(&head)));
                             let body = format!("{}{}", out.stdout, out.stderr);
                             if !body.trim().is_empty() {
-                                println!("{}", gutter(truncate(&body, 1500).trim_end()));
+                                tui::say(&gutter(truncate(&body, 1500).trim_end()));
                             }
                         }
                         if let Some(f) = self.trace.as_mut() {
@@ -361,15 +362,16 @@ impl Agent<'_> {
 fn repl(agent: &mut Agent) {
     agent.echo = true;
     tui::init();
-    println!("{} {}", tui::bold("conch"), tui::dim(&format!("· {} · {}", agent.llm.model, agent.work.display())));
-    println!(
-        "{}",
-        tui::dim(if tui::tty() {
-            "one task per line · /exit to leave · ↑↓ history"
-        } else {
-            "a task per line; /exit to leave"
-        })
-    );
+    tui::say(&format!(
+        "{} {}",
+        tui::bold("conch"),
+        tui::dim(&format!("· {} · {}", agent.llm.model, agent.work.display()))
+    ));
+    tui::say(&tui::dim(if tui::tty() {
+        "one task per line · /exit to leave · ↑↓ history"
+    } else {
+        "a task per line; /exit to leave"
+    }));
     let mut ed = tui::Editor::new();
     loop {
         let line = match ed.read("› ") {
@@ -390,12 +392,18 @@ fn repl(agent: &mut Agent) {
         // Tokens are billed, not unique: every step resends the whole history, so the number that
         // tells the truth about cost is the sum, and the per-step average is what it grows from.
         let per = tui::human(if steps > 0 { tokens / steps as u64 } else { 0 });
-        println!(
+        tui::say(&format!(
             "{} {}",
             head,
             tui::dim(&format!("· {steps} steps · {} tokens ({per}/step) · {secs:.1}s", tui::human(tokens)))
-        );
+        ));
     }
+}
+
+/// The first `n` characters of the first line: a command can be a heredoc, and one echoed line is
+/// all the screen needs.
+fn cell(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
 }
 
 /// Indent one block of command output behind a dim bar, the way a shell marks a continuation.
