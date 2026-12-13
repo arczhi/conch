@@ -43,6 +43,8 @@ Work like a surgeon:
 - Pick the test command once - the one the Makefile or README names - and reuse it exactly. Do not
   try a second runner to see if it agrees.
 - Change only what the report is about. Do not fix imports, style or other services on the way.
+- Stay inside `$CONCH_WORK`. Reading outside it buys nothing and writing there is refused, so a
+  disk-wide search for your own files is the classic way to burn ten turns finding nothing.
 - Fix the rule, not the symptom: a green check only counts if the rule itself is now right, not
   just unreachable from that one caller.
 
@@ -68,7 +70,7 @@ Options
   --effort <level>   reasoning effort: off/minimal/low/medium/high/max
   --base-url <url>   any OpenAI-compatible endpoint (self-hosted vllm, one-api, ...)
   --key <sk-...>     defaults to $DEEPSEEK_API_KEY and friends
-  --work <dir>       the directory the model works in, default ./work
+  --work <dir>       the directory the model works in, default . in a project, ./work otherwise
   --max-steps <n>    default 0 = no cap; a positive number is a hard budget
   --timeout <secs>   per-command timeout, default 120
   --mem <MB>         memory cap, default 512
@@ -97,7 +99,7 @@ fn main() {
         return;
     }
 
-    let work = PathBuf::from(get(&argv, "--work").unwrap_or_else(|| "./work".into()));
+    let work = PathBuf::from(get(&argv, "--work").unwrap_or_else(|| default_work().into()));
     // 0 means no cap: the same deal pi gets. Anything positive is a hard budget.
     let max_steps: usize = num(&argv, "--max-steps", 0);
     let mem_mb: u64 = num(&argv, "--mem", 512);
@@ -106,6 +108,12 @@ fn main() {
     let reply_tokens: u64 = num(&argv, "--reply-tokens", 8192); // room for a 3-block plan
 
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", work.display())));
+    // An empty window is not an error (the task may be "write this from scratch"), but it is the
+    // one thing that makes the model hunt the filesystem instead of working, so say it out loud.
+    if std::fs::read_dir(&work).map(|mut d| d.next().is_none()).unwrap_or(false) {
+        let abs = std::fs::canonicalize(&work).unwrap_or_else(|_| work.clone());
+        eprintln!("{} the work dir is empty: {}", tui::dim("note:"), abs.display());
+    }
 
     // --probe: run one command and print a structured result, for CI and edge-case assertions
     if let Some(cmd) = get(&argv, "--probe") {
@@ -686,6 +694,18 @@ fn truncate(s: &str, n: usize) -> String {
     let head: String = s.chars().take(head_n).collect();
     let tail: String = s.chars().skip(total - tail_n).collect();
     format!("{head}\n…({} chars elided, use line ranges)\n{tail}", total - n)
+}
+
+/// The directory you are standing in, when it is a project: running conch in a repo should work on
+/// that repo, not on an empty `./work` beside it. In a home directory it stays `./work`, so a stray
+/// `conch` cannot hand the model everything you own to write into.
+fn default_work() -> &'static str {
+    let markers = ["Cargo.toml", "package.json", "pyproject.toml", "go.mod", "Makefile", "CMakeLists.txt", ".git"];
+    if markers.iter().any(|m| Path::new(m).exists()) {
+        "."
+    } else {
+        "./work"
+    }
 }
 
 fn get(argv: &[String], name: &str) -> Option<String> {

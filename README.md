@@ -52,6 +52,13 @@ $ pytest -x -q
 ›
 ```
 
+Run it inside a repo and the repo is the window: `--work` defaults to `.` when the directory you
+are standing in looks like a project (`Cargo.toml`, `package.json`, `pyproject.toml`, `go.mod`,
+`Makefile`, `CMakeLists.txt`, `.git`), and to `./work` otherwise, so a stray `conch` in `$HOME`
+gets an empty scratch dir rather than your home directory to write into. An empty window prints
+`note: the work dir is empty: <path>` before the first turn, because that is the one situation
+where the model goes looking around the disk instead of working.
+
 The prompt runs the same `drive()` as `--task`, on the same conversation, so a follow-up ("now add a case for the empty basket") still knows what the last one did. It prints each command it runs (`$ ...`) and the tail of its output behind a `│` bar; `--task` mode stays quiet, prints one JSON line, and logs the plan to stderr for scripts.
 
 The input line edits like a shell: arrows, Home/End, Ctrl-A/E/U/K/W, Ctrl-C to drop the line, Ctrl-D or `/exit` to leave, and up/down through what you typed before. Colour and editing switch themselves off when stdin or stdout is not a terminal, so pipes, CI logs and the smoke test see plain text.
