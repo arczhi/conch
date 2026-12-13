@@ -7,7 +7,7 @@ set -euo pipefail
 
 BIN=${BIN:-./target/release/conch}
 WORK=$(mktemp -d)
-trap 'kill ${MOCK:-0} 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'kill ${MOCK:-0} 2>/dev/null || true; rm -rf "$WORK"' EXIT
 printf 'package main\n%.0s' $(seq 1000) >"$WORK/big.go"
 
 free_port() { python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])'; }
