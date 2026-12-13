@@ -8,6 +8,9 @@
 //! On macOS, the same policy in Seatbelt, applied in-process by libSystem: default deny, read the
 //! machine, write the work dir and the temp dirs, no network. No Docker, no VM, no daemon.
 //!
+//! Network is the one policy that is a choice: off by default, `--net` turns it on for the runs that
+//! need it (`go mod download`, a local server and a curl at it). The caps line says which one is on.
+//!
 //! No namespaces, no pivot_root, no image. That is 160 lines less than a container, it starts in
 //! microseconds instead of milliseconds, and it runs unprivileged in CI. What it gives up: host
 //! paths answer EACCES instead of ENOENT, and `ps` still shows host PIDs.
@@ -77,6 +80,7 @@ pub struct Output {
 pub struct Sandbox {
     base: Option<PathBuf>, // /sys/fs/cgroup/conch; without it only rlimits remain
     work: PathBuf,
+    net: bool,        // was --net given: the same fence with the network left open
     pub caps: String, // one line, printed once: what this machine actually enforces
 }
 
@@ -84,7 +88,7 @@ static SEQ: AtomicUsize = AtomicUsize::new(0);
 static WARNED: AtomicBool = AtomicBool::new(false);
 
 impl Sandbox {
-    pub fn new(work: &Path) -> io::Result<Self> {
+    pub fn new(work: &Path, net: bool) -> io::Result<Self> {
         let work = fs::canonicalize(work)?;
         #[cfg(target_os = "linux")]
         {
@@ -97,15 +101,17 @@ impl Sandbox {
                 Err(_) => None,
             };
             let caps = format!(
-                "sandbox: landlock={} seccomp=on cgroup={}",
+                "sandbox: landlock={} seccomp=on cgroup={} net={}",
                 if abi > 0 { format!("abi{abi}") } else { "off".into() },
-                if base.is_some() { "v2" } else { "off (rlimits only)" }
+                if base.is_some() { "v2" } else { "off (rlimits only)" },
+                onoff(net)
             );
-            Ok(Self { base, work, caps })
+            Ok(Self { base, work, caps, net })
         }
         #[cfg(target_os = "macos")]
         {
-            Ok(Self { base: None, work, caps: String::from("sandbox: seatbelt=on cgroup=off (rlimits only)") })
+            let caps = format!("sandbox: seatbelt=on cgroup=off (rlimits only) net={}", onoff(net));
+            Ok(Self { base: None, work, caps, net })
         }
     }
 
@@ -165,6 +171,7 @@ impl Sandbox {
             .env_clear() // then hand a filtered parent env back: toolchains need PATH and HOME
             .envs(std::env::vars().filter(|(k, _)| !secret(k) && !k.starts_with("CONCH_")))
             .env("CONCH_WORK", &self.work)
+            .env("CONCH_NET", u8::from(self.net).to_string())
             .env("CONCH_MEM", lim.mem_mb.to_string())
             .env("CONCH_CPU", (lim.timeout.as_secs() + 5).to_string())
             // Both must be writable under the policy; leaving HOME at /root breaks cargo and npm.
@@ -200,6 +207,7 @@ pub fn enter() -> ! {
     let work = var("CONCH_WORK");
     let (mem, cpu) = (var("CONCH_MEM"), var("CONCH_CPU"));
     let cg = std::env::var("CONCH_CG").ok();
+    let net = var("CONCH_NET") == "1";
 
     unsafe {
         #[cfg(target_os = "linux")]
@@ -227,7 +235,7 @@ pub fn enter() -> ! {
                 }
                 warn(&format!("landlock unavailable ({e}); the command runs less confined"));
             }
-            if let Err(e) = seccomp() {
+            if let Err(e) = seccomp(net) {
                 warn(&format!("seccomp unavailable ({e}); the command runs less confined"));
             }
         }
@@ -236,7 +244,7 @@ pub fn enter() -> ! {
             let _ = (&mem, &cg); // quotas there are the cpu rlimit and the process group
             set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
             libc::setsid();
-            if let Err(e) = seatbelt(&work) {
+            if let Err(e) = seatbelt(&work, net) {
                 eprintln!("sandbox: {e}");
                 std::process::exit(125);
             }
@@ -352,23 +360,26 @@ const JA: u16 = 0x05;
 const LD_W: u16 = 0x20;
 
 /// Deny list plus "no AF_INET socket", which is how this sandbox has no network without a netns.
+/// With `net` the family test is dropped: the deny list stays, the sockets come back.
 #[cfg(target_os = "linux")]
-unsafe fn seccomp() -> io::Result<()> {
+unsafe fn seccomp(net: bool) -> io::Result<()> {
     let ins = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
     let mut p = vec![ins(LD_W, 0)]; // A = seccomp_data.nr
     for nr in DENY {
         p.push(libc::sock_filter { code: JEQ, jt: 0, jf: 1, k: nr as u32 });
         p.push(ins(RET, RET_ERRNO | libc::EPERM as u32));
     }
-    p.push(libc::sock_filter { code: JEQ, jt: 1, jf: 0, k: libc::SYS_socket as u32 });
-    p.push(ins(JA, 0)); // not socket: skip the family test
-    let ja = p.len() - 1;
-    p.push(ins(LD_W, 16)); // A = args[0] = the address family
-    for fam in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
-        p.push(libc::sock_filter { code: JEQ, jt: 0, jf: 1, k: fam as u32 });
-        p.push(ins(RET, RET_ERRNO | libc::EACCES as u32));
+    if !net {
+        p.push(libc::sock_filter { code: JEQ, jt: 1, jf: 0, k: libc::SYS_socket as u32 });
+        p.push(ins(JA, 0)); // not socket: skip the family test
+        let ja = p.len() - 1;
+        p.push(ins(LD_W, 16)); // A = args[0] = the address family
+        for fam in [libc::AF_INET, libc::AF_INET6, libc::AF_PACKET] {
+            p.push(libc::sock_filter { code: JEQ, jt: 0, jf: 1, k: fam as u32 });
+            p.push(ins(RET, RET_ERRNO | libc::EACCES as u32));
+        }
+        p[ja].k = (p.len() - ja - 1) as u32;
     }
-    p[ja].k = (p.len() - ja - 1) as u32;
     p.push(ins(RET, RET_ALLOW));
 
     let prog = libc::sock_fprog { len: p.len() as u16, filter: p.as_mut_ptr() };
@@ -384,7 +395,7 @@ unsafe fn seccomp() -> io::Result<()> {
 /// read the machine, write the work dir and the temp dirs, no network. Credentials stay out of
 /// reach, and one `sandbox_init` covers every child, because a sandbox is inherited across exec.
 #[cfg(target_os = "macos")]
-unsafe fn seatbelt(work: &str) -> io::Result<()> {
+unsafe fn seatbelt(work: &str, net: bool) -> io::Result<()> {
     use std::os::raw::c_char;
     extern "C" {
         fn sandbox_init(profile: *const c_char, flags: u64, err: *mut *mut c_char) -> c_int;
@@ -400,8 +411,9 @@ unsafe fn seatbelt(work: &str) -> io::Result<()> {
          (allow ipc-posix*)\n(allow file-read*)\n(deny file-read* {})\n\
          (allow file-write* (subpath \"{work}\") (subpath \"/private/tmp\") \
          (subpath \"/private/var/folders\") (literal \"/dev/null\") (literal \"/dev/tty\") \
-         (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n(deny network*)\n",
-        shut.join(" ")
+         (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n({} network*)\n",
+        shut.join(" "),
+        if net { "allow" } else { "deny" }
     );
     let mut err: *mut c_char = std::ptr::null_mut();
     if sandbox_init(cstr(&profile).as_ptr(), 0, &mut err) == 0 {
@@ -418,6 +430,14 @@ unsafe fn seatbelt(work: &str) -> io::Result<()> {
 }
 
 // ---- small helpers ---------------------------------------------------------------------------
+
+fn onoff(b: bool) -> &'static str {
+    if b {
+        "on"
+    } else {
+        "off"
+    }
+}
 
 /// Anything that smells like a credential stays out: the sandbox must never see the API key.
 fn secret(k: &str) -> bool {

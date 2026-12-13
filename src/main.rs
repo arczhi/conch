@@ -74,6 +74,7 @@ Options
   --max-steps <n>    default 0 = no cap; a positive number is a hard budget
   --timeout <secs>   per-command timeout, default 120
   --mem <MB>         memory cap, default 512
+  --net              let commands reach the network (go mod download, curl, a local server)
   --reply-tokens <n> cap on one reply, default 8192
   --no-sandbox       run unisolated (debugging only, no protection at all)
 
@@ -105,6 +106,7 @@ fn main() {
     let mem_mb: u64 = num(&argv, "--mem", 512);
     let timeout: u64 = num(&argv, "--timeout", 120);
     let no_sandbox = argv.iter().any(|a| a == "--no-sandbox");
+    let net = argv.iter().any(|a| a == "--net");
     let reply_tokens: u64 = num(&argv, "--reply-tokens", 8192); // room for a 3-block plan
 
     std::fs::create_dir_all(&work).unwrap_or_else(|e| die(&format!("cannot create {}: {e}", work.display())));
@@ -117,7 +119,7 @@ fn main() {
 
     // --probe: run one command and print a structured result, for CI and edge-case assertions
     if let Some(cmd) = get(&argv, "--probe") {
-        probe(&work, &cmd, mem_mb, timeout, no_sandbox);
+        probe(&work, &cmd, mem_mb, timeout, no_sandbox, net);
     }
 
     // No --task and no --file is not an error any more: it opens the prompt.
@@ -136,7 +138,7 @@ fn main() {
     .map(|l| l.with_effort(get(&argv, "--effort").as_deref()).with_reply_tokens(reply_tokens))
     .unwrap_or_else(|e| die(&e));
 
-    let sandbox = open_sandbox(&work, no_sandbox);
+    let sandbox = open_sandbox(&work, no_sandbox, net);
     let limits = Limits { mem_mb, pids: 128, cpu_pct: 200, timeout: Duration::from_secs(timeout) };
     let trace_path = work.parent().unwrap_or(Path::new(".")).join("trace.jsonl");
     let mut trace = OpenOptions::new().create(true).append(true).open(&trace_path).ok();
@@ -491,8 +493,8 @@ fn parse(reply: &str) -> Option<Action> {
 /// exactly like a successful edit otherwise, and the model then "verifies" a change nobody made.
 const CHANGED: &str = r#"
 if git rev-parse --git-dir >/dev/null 2>&1; then
-  d=$(git diff -U2 -- . 2>/dev/null | head -c 1200)
-  u=$(git ls-files --others --exclude-standard | head -5)
+  d=$(git -c core.quotePath=false diff -U2 -- . 2>/dev/null | head -c 1200)
+  u=$(git -c core.quotePath=false ls-files --others --exclude-standard | head -5)
   if [ -z "$d$u" ]; then printf '\n[changed]\nnothing\n'; else printf '\n[changed]\n%s\n%s\n' "$d" "$u"; fi
 fi
 "#;
@@ -520,19 +522,19 @@ fn exec(sandbox: Option<&Sandbox>, work: &Path, shell: &str, lim: &Limits, with_
     }
 }
 
-fn open_sandbox(work: &Path, no_sandbox: bool) -> Option<Sandbox> {
+fn open_sandbox(work: &Path, no_sandbox: bool, net: bool) -> Option<Sandbox> {
     if no_sandbox {
         eprintln!("warning: --no-sandbox, commands run unprotected on the current filesystem");
         return None;
     }
-    let sb = Sandbox::new(work).unwrap_or_else(|e| die(&e.to_string()));
+    let sb = Sandbox::new(work, net).unwrap_or_else(|e| die(&e.to_string()));
     eprintln!("{}", sb.caps); // one honest line: what this machine actually enforces
     Some(sb)
 }
 
 /// Run one command and print a structured result. CI and the edge-case script use only this.
-fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool) -> ! {
-    let sb = open_sandbox(work, no_sandbox);
+fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool, net: bool) -> ! {
+    let sb = open_sandbox(work, no_sandbox, net);
     let lim = Limits { mem_mb, pids: 128, cpu_pct: 200, timeout: Duration::from_secs(timeout) };
     let out = exec(sb.as_ref(), work, cmd, &lim, false);
     // Plain text so shell scripts can assert on it; the JSON summary is the last line

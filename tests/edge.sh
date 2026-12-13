@@ -59,6 +59,9 @@ r=$(run 'unshare -U true 2>&1'); has "new user namespace denied" 'ermission|not 
 r=$(run 'chroot / true 2>&1'); has "chroot denied" 'ermission|not permitted|Operation' "$r"
 r=$(run 'python3 -c "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)" 2>&1'); has "AF_INET socket refused: no network" 'ermission denied' "$r"
 r=$(run 'python3 -c "import socket; socket.socket(socket.AF_UNIX); print(\"UNIXOK\")" 2>&1'); has "AF_UNIX still allowed" 'UNIXOK' "$r"
+# --net keeps the file rules and drops only the socket fence; loopback proves the branch, offline
+r=$(timeout 20 "$BIN" --work "$WORK" --net --probe 'python3 -c "import socket; socket.socket().bind((\"127.0.0.1\",0)); print(\"BOUND\")"' 2>&1); has "--net opens the socket" 'BOUND' "$r"
+r=$(timeout 20 "$BIN" --work "$WORK" --net --probe 'echo hi > in.txt; echo WROTE' 2>&1); has "--net keeps the file rules" 'WROTE' "$r"
 r=$(run 'echo $$'); hasnt "not a new pid namespace" '^1$' "$(stdout_of "$r")"
 r=$(run 'env | grep -c "KEY\|TOKEN\|SECRET" || true'); has "no key or token leaks" '^0$' "$(stdout_of "$r")"
 

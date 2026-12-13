@@ -119,11 +119,12 @@ One turn = one policy installed in a forked child. No namespaces, no root, no im
 
 - **Seatbelt** (macOS): an SBPL profile applied in-process by `libSystem` before `exec`, so the
   policy covers the whole tree: default deny, read the machine, write the work dir and the temp
-  dirs, and `(deny network*)`. `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.netrc`
+  dirs, and `(deny network*)` unless you ask for `--net`. `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.netrc`
   and the Keychain stay unreadable even though everything else is. There is no cgroup on macOS, so
   memory quotas are the `RLIMIT_CPU` and the process group.
 - **Landlock**: `/usr /bin /sbin /lib /lib64 /etc /proc /sys /dev` are readable and executable, the work dir and `/tmp` are read-write, and everything else answers `EACCES`. The model can read the system it needs to build against, and cannot write a byte outside the work dir.
 - **seccomp**: 21 syscalls are refused with `EPERM` — `mount`, `umount2`, `pivot_root`, `setns`, `unshare`, `bpf`, `ptrace`, `process_vm_readv/writev`, `keyctl`, `add_key`, `request_key`, `perf_event_open`, `userfaultfd`, `init_module`, `finit_module`, `delete_module`, `kexec_load`, `chroot`, `open_by_handle_at`, `reboot` — and `socket(AF_INET/AF_INET6/AF_PACKET)` returns `EACCES`. That socket rule is the whole network fence: no netns, no iptables, still no route out. `AF_UNIX` keeps working, so local IPC and `socketpair` are unaffected.
+- **Network is off by default.** Both kernels enforce it in the policy — Landlock's `socket` rule on Linux, `(deny network*)` on macOS — so a build that tries to fetch a module fails instead of silently reaching out. When the task is *about* the network (`go mod download`, `npm install`, `curl` an API, start a local server and hit it end to end), say so on the command line: `conch --net`. Nothing else changes: the same file rules, the same syscall list, and the caps line says which fence you got (`net=on` / `net=off`) instead of leaving you to guess.
 - **no_new_privs**, so nothing in the tree can gain a privilege by exec.
 - **cgroup v2** when the machine lets us write it: `memory.max`, `pids.max`, `cpu.max`, `memory.oom.group=1`, and `cgroup.kill` on timeout so `sleep 999 &` does not survive. `RLIMIT_AS`/`RLIMIT_CPU` plus `setsid`/`kill(-pgid)` are the floor underneath.
 - **no uid change**: the command runs as whoever started conch. The policy, not the uid, is the boundary. (Dropping to `nobody` sounds safer and is a trap: a bind-mounted repo is often world-writable with root-owned files, so the model could create files and not edit them.)
@@ -131,8 +132,8 @@ One turn = one policy installed in a forked child. No namespaces, no root, no im
 What it costs, stated plainly: a denied path answers `EACCES` instead of `ENOENT`, `ps` still sees host PIDs, and `/tmp` is shared scratch. What it buys: no root, no image, no namespace setup — it starts in microseconds instead of milliseconds, runs in unprivileged CI, and reports one honest line before the first command:
 
 ```
-sandbox: landlock=abi8 seccomp=on cgroup=off (rlimits only)
-sandbox: seatbelt=on cgroup=off (rlimits only)          # macOS
+sandbox: landlock=abi8 seccomp=on cgroup=off (rlimits only) net=off
+sandbox: seatbelt=on cgroup=off (rlimits only) net=off   # macOS
 ```
 
 That line is the contract: whatever the machine refuses to give, it says so instead of pretending. Compare with Docker, which is namespace + cgroup + 12 capabilities + 44 blocked syscalls + AppArmor; conch keeps the policy layer and drops the container. It is not a boundary against a hostile root process. It is a boundary against a model's shell.
@@ -194,8 +195,8 @@ docker run --rm -v "$PWD":/app -w /app \
 
 - `cargo test`: 16 unit tests — parser, truncation, prose, error-location reader, wide-char width, seccomp program shape
 - `tests/smoke.sh`: boots a mock OpenAI-compatible server and runs the whole loop, **no key needed**, sandbox on
-- `tests/edge.sh`: 31 sandbox edge cases (write denied outside work, `Seccomp: 2`, no `AF_INET`, no `chroot`, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...), all of them passing **without root**
-- `tests/macos.sh`: the same promises on the Mac — Seatbelt on, write inside the work dir, write refused outside it, no network, `~/.ssh` unreadable
+- `tests/edge.sh`: 33 sandbox edge cases (write denied outside work, `Seccomp: 2`, no `AF_INET` unless `--net`, no `chroot`, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...), all of them passing **without root**
+- `tests/macos.sh`: the same promises on the Mac — Seatbelt on, write inside the work dir, write refused outside it, no network (and loopback opens only under `--net`), `~/.ssh` unreadable
 
 GitHub Actions runs four jobs: `check` (fmt/clippy/test/smoke on Linux), `macos` (the same gate plus `tests/macos.sh`, on a macOS runner), `sandbox` (edge, unprivileged) and `evals` (the task suite self-check). All four must be green before a merge. The `sandbox` job probes `landlock` and `cgroup` availability first and prints what it found — cases like `pids.max` only mean something on real Linux with delegatable cgroups.
 

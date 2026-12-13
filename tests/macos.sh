@@ -19,6 +19,11 @@ if [ -s "$WORK/in.txt" ]; then echo "  âœ“ the file is on disk"; else echo "  âœ
 check "write outside is refused" 'Operation not permitted' "$(probe "echo x > $HOME/.conch-outside-$$")"
 check "no network" 'net-denied' \
 	"$(probe 'curl -sS -m 3 https://example.com >/dev/null && echo net-ok || echo net-denied')"
+# --net is the same fence with the sockets left in: loopback, so the check works offline
+open_loopback='python3 -c "import socket; socket.socket().bind((\"127.0.0.1\",0)); print(\"bound\")"'
+check "no loopback without --net" 'exit=1' "$(probe "$open_loopback")"
+check "loopback with --net" 'bound' "$("$BIN" --work "$WORK" --net --probe "$open_loopback" 2>&1 || true)"
+check "the caps line says so" 'net=on' "$("$BIN" --work "$WORK" --net --probe true 2>&1 || true)"
 if [ -d "$HOME/.ssh" ]; then
 	check "keys are unreadable" 'Operation not permitted' "$(probe "ls $HOME/.ssh 2>&1")"
 fi
