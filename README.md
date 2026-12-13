@@ -82,37 +82,39 @@ Keys come from the environment (`DEEPSEEK_API_KEY` and friends) and **never ente
 
 ## Platforms
 
-| host | how conch runs | notes |
+| host | fence | how conch runs |
 |---|---|---|
-| Linux x86_64 / arm64 | native binary | needs Landlock (kernel 5.13+), no root |
-| macOS (Apple Silicon / Intel) | Linux binary of the same arch inside Docker | `make install-macos`; arm64 on M-series, not amd64 |
-| Windows | WSL2, or the same Docker launcher | no native build |
+| Linux x86_64 / arm64 | Landlock + seccomp + cgroup v2 | native binary; needs kernel 5.13+, no root |
+| macOS (Apple Silicon / Intel) | Seatbelt | native binary; `make install-macos`, no Docker |
+| Windows | — | WSL2, where conch is a normal Linux binary |
 
-There is no native Windows build, and that is a deliberate omission rather than a missing port. The fence is Landlock plus seccomp plus `no_new_privs`: three Linux kernel mechanisms. The Windows equivalents — AppContainer, restricted tokens, Job objects — form a different sandbox with a different policy language, and Windows has no `bash` for the loop to drive. Adding them would mean a second `sandbox.rs` and a second command layer, which is exactly the kind of surface this project refuses to carry.
+There is no native Windows build, and that is a deliberate omission rather than a missing port. A fence on Windows means AppContainer, restricted tokens and Job objects: a third policy language, and no `bash` for the loop to drive. The Windows equivalents — AppContainer, restricted tokens, Job objects — form a different sandbox with a different policy language, and Windows has no `bash` for the loop to drive. Adding them would mean a second `sandbox.rs` and a second command layer, which is exactly the kind of surface this project refuses to carry.
 
-WSL2 is a real Linux kernel with Landlock in it, so `cargo build --release` inside WSL2 produces the same binary CI tests, with native speed and a normal path for `/work`. Docker Desktop on Windows works the same way the macOS launcher does, with the same copy-in/copy-out cost.
+WSL2 is a real Linux kernel with Landlock in it, so `cargo build --release` inside WSL2 produces the same binary CI tests, with native speed and a normal path for `/work`.
 
 ## Install on macOS
 
-Landlock and seccomp are Linux, so the binary is Linux and the Mac gets a launcher:
+macOS has its own kernel sandbox, so the Mac gets a native binary and nothing else: no Docker, no
+VM, no daemon, and the work dir is your real directory rather than a copy.
 
 ```bash
-make install-macos      # builds in docker, installs ~/.local/bin/conch
+make install-macos      # cargo build --release, installs ~/.local/bin/conch
 export DEEPSEEK_API_KEY=sk-...
 cd ~/coding/myrepo && conch
 ```
 
-`scripts/conch-macos` copies the current directory into the container, runs there, and copies
-whatever changed back. Two things to know: it copies the tree each run, so a repo with a large
-`node_modules` is slow to start, and a file the agent *deleted* stays on the host - copying back
-adds and overwrites, it never removes. A bind mount would be faster and is not an option: Docker
-Desktop's virtiofs accepts Landlock rules and then ignores them, so conch would refuse the dir
-outright (see below).
+Needs Rust (`rustup`). `make macos` then checks the fence on the host: write inside the work dir,
+write refused outside it, no network, `~/.ssh` unreadable.
 
 ## What the sandbox does
 
 One turn = one policy installed in a forked child. No namespaces, no root, no image.
 
+- **Seatbelt** (macOS): an SBPL profile applied in-process by `libSystem` before `exec`, so the
+  policy covers the whole tree: default deny, read the machine, write the work dir and the temp
+  dirs, and `(deny network*)`. `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.netrc`
+  and the Keychain stay unreadable even though everything else is. There is no cgroup on macOS, so
+  memory quotas are the `RLIMIT_CPU` and the process group.
 - **Landlock**: `/usr /bin /sbin /lib /lib64 /etc /proc /sys /dev` are readable and executable, the work dir and `/tmp` are read-write, and everything else answers `EACCES`. The model can read the system it needs to build against, and cannot write a byte outside the work dir.
 - **seccomp**: 21 syscalls are refused with `EPERM` — `mount`, `umount2`, `pivot_root`, `setns`, `unshare`, `bpf`, `ptrace`, `process_vm_readv/writev`, `keyctl`, `add_key`, `request_key`, `perf_event_open`, `userfaultfd`, `init_module`, `finit_module`, `delete_module`, `kexec_load`, `chroot`, `open_by_handle_at`, `reboot` — and `socket(AF_INET/AF_INET6/AF_PACKET)` returns `EACCES`. That socket rule is the whole network fence: no netns, no iptables, still no route out. `AF_UNIX` keeps working, so local IPC and `socketpair` are unaffected.
 - **no_new_privs**, so nothing in the tree can gain a privilege by exec.
@@ -139,14 +141,14 @@ Note for running conch *inside* a container: `seccomp` and `landlock` syscalls m
 main.rs      loop: request → parse ```bash → run → paste back      ~370 lines (+100 tests)
              one Agent, drive(), and the prompt all in that one file
 llm.rs       provider table + two wire formats + retry             ~150 lines
-sandbox.rs   landlock + seccomp + cgroup + timeout                 ~290 lines
+sandbox.rs   landlock + seccomp + cgroup (Linux), seatbelt (macOS) ~510 lines
 ```
 
 Execution path (debug along this chain):
 
 ```
 task → LLM → parse(```bash | DONE) → sandbox.run
-     → cgroup quotas → spawn conch __enter → landlock + seccomp + no_new_privs → sh -c
+     → cgroup quotas → spawn conch __enter → landlock + seccomp (or seatbelt) → sh -c
      → capture stdout/stderr → trace.jsonl → feed back → next turn
 ```
 
@@ -173,16 +175,16 @@ docker run --rm --privileged --cgroupns=host -v "$PWD":/app -w /app ...
 make ci      # = fmt + clippy + test + build + smoke + edge
 ```
 
-On macOS `make ci` stops at `cargo clippy`: the sandbox is built on Linux-only libc symbols
-(`landlock_*`, `seccomp`, `SYS_*`), so the whole gate only runs on Linux. Locally, run it inside
-the build container instead:
+On macOS, `make macos` runs the half of the gate that makes sense there — the same tests, the same
+smoke, plus the Seatbelt checks in `tests/macos.sh`. `make edge` is Linux-only by nature (it
+asserts `Seccomp: 2`, no `AF_INET`, no `chroot`), so the full gate runs on Linux:
 
 ```bash
 docker run --rm -v "$PWD":/app -w /app \
   rust:1-alpine sh -c 'apk add --no-cache musl-dev gcc bash python3 && make ci'
 ```
 
-- `cargo test`: 13 unit tests — parser, truncation, error-location reader, seccomp program shape
+- `cargo test`: 16 unit tests — parser, truncation, prose, error-location reader, wide-char width, seccomp program shape
 - `tests/smoke.sh`: boots a mock OpenAI-compatible server and runs the whole loop, **no key needed**, sandbox on
 - `tests/edge.sh`: 31 sandbox edge cases (write denied outside work, `Seccomp: 2`, no `AF_INET`, no `chroot`, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...), all of them passing **without root**
 

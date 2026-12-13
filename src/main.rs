@@ -794,6 +794,7 @@ mod tests {
         let work = std::env::temp_dir().join(format!("conch-ctx-{}", std::process::id()));
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("a.py"), "1\n2\n3\n4\n").unwrap();
+        let work = std::fs::canonicalize(&work).unwrap(); // /var is /private/var on macOS
         let text = "Traceback (most recent call last):\n  File \"a.py\", line 3, in f\nZeroDivisionError";
         let got = context(text, &work);
         assert!(got.contains("--- a.py:3 ---"), "{got}");

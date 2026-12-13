@@ -88,7 +88,7 @@ impl Raw {
                 return None;
             }
             let old = t;
-            t.c_lflag &= !(libc::ICANON | libc::ECHO);
+            t.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN);
             t.c_iflag &= !(libc::IXON | libc::ICRNL);
             t.c_cc[libc::VMIN] = 1;
             t.c_cc[libc::VTIME] = 0;
@@ -110,11 +110,15 @@ impl Drop for Raw {
 
 fn getc() -> io::Result<Option<u8>> {
     let mut b = 0u8;
-    let n = unsafe { libc::read(0, &mut b as *mut u8 as *mut libc::c_void, 1) };
-    match n {
-        1 => Ok(Some(b)),
-        0 => Ok(None),
-        _ => Err(io::Error::last_os_error()),
+    loop {
+        let n = unsafe { libc::read(0, &mut b as *mut u8 as *mut libc::c_void, 1) };
+        match n {
+            1 => return Ok(Some(b)),
+            0 => return Ok(None),
+            // A resized window or a stopped job interrupts the read, not the session.
+            _ if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted => continue,
+            _ => return Err(io::Error::last_os_error()),
+        }
     }
 }
 
@@ -188,6 +192,7 @@ impl Editor {
                     buf.clear();
                     at = 0;
                 }
+                26 => continue,
                 23 => {
                     let mut i = at;
                     while i > 0 && buf[i - 1] == ' ' {
@@ -205,7 +210,16 @@ impl Editor {
                 27 => {
                     // ESC [ A/B/C/D/H/F, and nothing else worth handling.
                     let (Some(a), Some(c)) = (getc()?, getc()?) else { continue };
-                    if a != b'[' {
+                    if a != b'[' && a != b'O' {
+                        continue;
+                    }
+                    if c.is_ascii_digit() {
+                        // 200~ / 201~ bracket a paste: the text itself arrives as ordinary bytes.
+                        while let Some(x) = getc()? {
+                            if x == b'~' {
+                                break;
+                            }
+                        }
                         continue;
                     }
                     match c {

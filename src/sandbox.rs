@@ -1,9 +1,12 @@
 //! conch's sandbox: a policy, not a container.
 //!
-//! Three kernel features, each one line of intent:
+//! On Linux, three kernel features, each one line of intent:
 //!   - Landlock: read the system, write only the work dir (no root needed)
 //!   - seccomp:   no mount/unshare/ptrace/..., and no AF_INET sockets (no root needed)
 //!   - cgroup v2: memory, pids and cpu quotas, plus one atomic kill for the whole tree
+//!
+//! On macOS, the same policy in Seatbelt, applied in-process by libSystem: default deny, read the
+//! machine, write the work dir and the temp dirs, no network. No Docker, no VM, no daemon.
 //!
 //! No namespaces, no pivot_root, no image. That is 160 lines less than a container, it starts in
 //! microseconds instead of milliseconds, and it runs unprivileged in CI. What it gives up: host
@@ -27,10 +30,12 @@ const OUTPUT_CAP: usize = 32 * 1024;
 /// Internal subcommand: see `enter()` at the bottom of this file
 pub const ENTER: &str = "__enter";
 /// Read-only for the command; everything outside this list plus the work dir is denied.
+#[cfg(target_os = "linux")]
 const RO: [&str; 9] = ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/proc", "/sys", "/dev"];
 /// syscalls that only ever help an escape, a kernel module or a debugger.
 /// Numbers come from libc, never from a table: they differ per architecture, and a wrong one
 /// blocks something innocent (101 is nanosleep on arm64, ptrace on x86_64).
+#[cfg(target_os = "linux")]
 const DENY: [libc::c_long; 21] = [
     libc::SYS_mount,
     libc::SYS_umount2,
@@ -80,20 +85,28 @@ static WARNED: AtomicBool = AtomicBool::new(false);
 
 impl Sandbox {
     pub fn new(work: &Path) -> io::Result<Self> {
-        let abi = landlock_abi();
-        let base = PathBuf::from("/sys/fs/cgroup/conch");
-        let base = match fs::create_dir_all(&base)
-            .and_then(|()| fs::write(base.join("cgroup.subtree_control"), "+memory +pids +cpu"))
+        let work = fs::canonicalize(work)?;
+        #[cfg(target_os = "linux")]
         {
-            Ok(()) => Some(base),
-            Err(_) => None,
-        };
-        let caps = format!(
-            "sandbox: landlock={} seccomp=on cgroup={}",
-            if abi > 0 { format!("abi{abi}") } else { "off".into() },
-            if base.is_some() { "v2" } else { "off (rlimits only)" }
-        );
-        Ok(Self { base, work: fs::canonicalize(work)?, caps })
+            let abi = landlock_abi();
+            let base = PathBuf::from("/sys/fs/cgroup/conch");
+            let base = match fs::create_dir_all(&base)
+                .and_then(|()| fs::write(base.join("cgroup.subtree_control"), "+memory +pids +cpu"))
+            {
+                Ok(()) => Some(base),
+                Err(_) => None,
+            };
+            let caps = format!(
+                "sandbox: landlock={} seccomp=on cgroup={}",
+                if abi > 0 { format!("abi{abi}") } else { "off".into() },
+                if base.is_some() { "v2" } else { "off (rlimits only)" }
+            );
+            Ok(Self { base, work, caps })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Ok(Self { base: None, work, caps: String::from("sandbox: seatbelt=on cgroup=off (rlimits only)") })
+        }
     }
 
     pub fn run(&self, shell: &str, lim: &Limits) -> io::Result<Output> {
@@ -163,6 +176,9 @@ impl Sandbox {
         if let Some(cg) = cg {
             c.env("CONCH_CG", cg.join("cgroup.procs"));
         }
+        // HOME is /tmp inside the fence; Seatbelt still needs to know what to keep out.
+        #[cfg(target_os = "macos")]
+        c.env("CONCH_HOME_REAL", std::env::var("HOME").unwrap_or_default());
         c.spawn()
     }
 }
@@ -186,31 +202,44 @@ pub fn enter() -> ! {
     let cg = std::env::var("CONCH_CG").ok();
 
     unsafe {
-        if let Some(p) = cg.as_deref().and_then(|p| CString::new(p).ok()) {
-            self_into_cgroup(&p); // first: anything spawned earlier would escape the quota
-        }
-        // RLIMIT_AS counts reserved address space, and the JVM and the Go runtime reserve many
-        // times what they touch: a literal cap kills them at startup. A cgroup, when present,
-        // is the one that measures real memory; this fallback only stops runaway allocation.
-        set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 22);
-        set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
-        if libc::geteuid() != 0 {
-            set_limit(libc::RLIMIT_NPROC as c_int, 4096); // fork-bomb floor when cgroup is absent
-        }
-        libc::setsid(); // the parent can kill(-pgid) to wipe the whole group at once
-        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(p) = cg.as_deref().and_then(|p| CString::new(p).ok()) {
+                self_into_cgroup(&p); // first: anything spawned earlier would escape the quota
+            }
+            // RLIMIT_AS counts reserved address space, and the JVM and the Go runtime reserve many
+            // times what they touch: a literal cap kills them at startup. A cgroup, when present,
+            // is the one that measures real memory; this fallback only stops runaway allocation.
+            set_limit(libc::RLIMIT_AS as c_int, mem.parse::<u64>().unwrap_or(512) << 22);
+            set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
+            if libc::geteuid() != 0 {
+                set_limit(libc::RLIMIT_NPROC as c_int, 4096); // fork-bomb floor when cgroup is absent
+            }
+            libc::setsid(); // the parent can kill(-pgid) to wipe the whole group at once
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
 
-        if let Err(e) = confine(&work) {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                // The policy is irreversible once applied. If it made our own work dir
-                // unreadable, every command would fail with no explanation: stop here instead.
+            if let Err(e) = confine(&work) {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    // The policy is irreversible once applied. If it made our own work dir
+                    // unreadable, every command would fail with no explanation: stop here instead.
+                    eprintln!("sandbox: {e}");
+                    std::process::exit(125);
+                }
+                warn(&format!("landlock unavailable ({e}); the command runs less confined"));
+            }
+            if let Err(e) = seccomp() {
+                warn(&format!("seccomp unavailable ({e}); the command runs less confined"));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (&mem, &cg); // quotas there are the cpu rlimit and the process group
+            set_limit(libc::RLIMIT_CPU as c_int, cpu.parse().unwrap_or(125));
+            libc::setsid();
+            if let Err(e) = seatbelt(&work) {
                 eprintln!("sandbox: {e}");
                 std::process::exit(125);
             }
-            warn(&format!("landlock unavailable ({e}); the command runs less confined"));
-        }
-        if let Err(e) = seccomp() {
-            warn(&format!("seccomp unavailable ({e}); the command runs less confined"));
         }
         if libc::chdir(cstr(&work).as_ptr()) != 0 {
             eprintln!("sandbox: cannot enter {work}");
@@ -225,6 +254,7 @@ pub fn enter() -> ! {
 /// Landlock: read the system, write only the work dir. Deliberately no uid drop: a bind-mounted
 /// work dir often shows up world-writable, and dropping to `nobody` there would make the repo
 /// read-only - the files are root-owned. The policy, not the uid, is what confines the command.
+#[cfg(target_os = "linux")]
 unsafe fn confine(work: &str) -> io::Result<()> {
     let abi = landlock_abi();
     if abi < 1 {
@@ -273,17 +303,20 @@ unsafe fn confine(work: &str) -> io::Result<()> {
 }
 
 #[repr(C)]
+#[cfg(target_os = "linux")]
 struct RulesetAttr {
     handled_access_fs: u64,
     handled_access_net: u64,
 }
 #[repr(C)]
+#[cfg(target_os = "linux")]
 struct PathBeneath {
     allowed_access: u64,
     parent_fd: c_int,
 }
 
 /// One allow rule: this path hierarchy, these access bits.
+#[cfg(target_os = "linux")]
 unsafe fn allow(ruleset: c_int, path: &str, access: u64) -> io::Result<()> {
     let fd = libc::open(cstr(path).as_ptr(), libc::O_PATH | libc::O_CLOEXEC);
     if fd < 0 {
@@ -298,20 +331,28 @@ unsafe fn allow(ruleset: c_int, path: &str, access: u64) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn landlock_abi() -> i64 {
     unsafe { libc::syscall(444, std::ptr::null::<RulesetAttr>(), 0, 1) as i64 } // version query
 }
 
 // ---- seccomp ---------------------------------------------------------------------------------
 
+#[cfg(target_os = "linux")]
 const RET_ERRNO: u32 = 0x0005_0000;
+#[cfg(target_os = "linux")]
 const RET_ALLOW: u32 = 0x7fff_0000;
+#[cfg(target_os = "linux")]
 const RET: u16 = 0x06;
+#[cfg(target_os = "linux")]
 const JEQ: u16 = 0x15;
+#[cfg(target_os = "linux")]
 const JA: u16 = 0x05;
+#[cfg(target_os = "linux")]
 const LD_W: u16 = 0x20;
 
 /// Deny list plus "no AF_INET socket", which is how this sandbox has no network without a netns.
+#[cfg(target_os = "linux")]
 unsafe fn seccomp() -> io::Result<()> {
     let ins = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };
     let mut p = vec![ins(LD_W, 0)]; // A = seccomp_data.nr
@@ -337,6 +378,45 @@ unsafe fn seccomp() -> io::Result<()> {
     Ok(())
 }
 
+// ---- seatbelt (macOS) ------------------------------------------------------------------------
+
+/// The same policy as Landlock, written in SBPL and applied in-process by libSystem: default deny,
+/// read the machine, write the work dir and the temp dirs, no network. Credentials stay out of
+/// reach, and one `sandbox_init` covers every child, because a sandbox is inherited across exec.
+#[cfg(target_os = "macos")]
+unsafe fn seatbelt(work: &str) -> io::Result<()> {
+    use std::os::raw::c_char;
+    extern "C" {
+        fn sandbox_init(profile: *const c_char, flags: u64, err: *mut *mut c_char) -> c_int;
+        fn sandbox_free_error(err: *mut c_char);
+    }
+    let home = std::env::var("CONCH_HOME_REAL").unwrap_or_default();
+    let shut: Vec<String> = ["/.ssh", "/.gnupg", "/.aws", "/.kube", "/.docker", "/.netrc", "/Library/Keychains"]
+        .iter()
+        .map(|d| format!("(subpath \"{home}{d}\")"))
+        .collect();
+    let profile = format!(
+        "(version 1)\n(deny default)\n(allow process*)\n(allow sysctl-read)\n(allow mach*)\n\
+         (allow ipc-posix*)\n(allow file-read*)\n(deny file-read* {})\n\
+         (allow file-write* (subpath \"{work}\") (subpath \"/private/tmp\") \
+         (subpath \"/private/var/folders\") (literal \"/dev/null\") (literal \"/dev/tty\") \
+         (literal \"/dev/stdout\") (literal \"/dev/stderr\"))\n(deny network*)\n",
+        shut.join(" ")
+    );
+    let mut err: *mut c_char = std::ptr::null_mut();
+    if sandbox_init(cstr(&profile).as_ptr(), 0, &mut err) == 0 {
+        return Ok(());
+    }
+    let why = if err.is_null() {
+        String::from("sandbox_init refused the profile")
+    } else {
+        let m = std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned();
+        sandbox_free_error(err);
+        m
+    };
+    Err(io::Error::other(why))
+}
+
 // ---- small helpers ---------------------------------------------------------------------------
 
 /// Anything that smells like a credential stays out: the sandbox must never see the API key.
@@ -346,6 +426,7 @@ fn secret(k: &str) -> bool {
 }
 
 /// One line per distinct problem, never repeated: the model reads this stderr too.
+#[cfg(target_os = "linux")]
 fn warn(msg: &str) {
     if !WARNED.swap(true, Ordering::Relaxed) {
         eprintln!("warning: {msg}");
@@ -361,6 +442,7 @@ fn set_limit(resource: c_int, value: u64) {
     unsafe { libc::setrlimit(resource as _, &lim) };
 }
 
+#[cfg(target_os = "linux")]
 unsafe fn self_into_cgroup(path: &CString) {
     let fd = libc::open(path.as_ptr(), libc::O_WRONLY);
     if fd < 0 {
@@ -397,10 +479,11 @@ fn reap(cg: &Path) {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn deny_list_has_no_duplicates() {
         let mut v = DENY.to_vec();
@@ -409,6 +492,7 @@ mod tests {
         assert_eq!(v.len(), DENY.len());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn seccomp_program_is_well_formed() {
         let ins = |code: u16, k: u32| libc::sock_filter { code, jt: 0, jf: 0, k };

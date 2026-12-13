@@ -1,6 +1,6 @@
 BIN := target/release/conch
 
-.PHONY: ci fmt lint test build edge smoke tasks eval-check eval clean install-macos
+.PHONY: ci fmt lint test build edge smoke macos tasks eval-check eval clean install-macos
 
 # exactly what CI runs, in one command
 ci: fmt lint test build smoke edge
@@ -24,6 +24,10 @@ smoke: build
 # real sandbox edge cases; needs root + cgroup v2
 edge: build
 	sudo -E BIN=$(BIN) ./tests/edge.sh
+
+# the macOS half of the same promises, on the host: no container, no root
+macos: build
+	BIN=$(BIN) ./tests/macos.sh
 
 # regenerate the 16 eval tasks (10 Python + one per language)
 tasks:

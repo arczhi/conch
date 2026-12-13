@@ -25,6 +25,24 @@ jobs:
       - name: smoke (mock provider, no key)
         run: ./tests/smoke.sh
 
+  macos:
+    name: seatbelt + smoke (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --all
+      - run: cargo build --release
+      - name: seatbelt checks, on the host
+        run: BIN=./target/release/conch ./tests/macos.sh
+      - name: smoke (mock provider, no key)
+        run: ./tests/smoke.sh
+
   sandbox:
     name: sandbox edge cases
     runs-on: ubuntu-24.04

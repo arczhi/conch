@@ -1,26 +1,16 @@
 #!/usr/bin/env bash
-# Build conch for Linux (where Landlock and seccomp exist), then put it on this Mac's PATH behind
-# a launcher that runs it in a container. Re-run this after pulling new code.
+# Build conch natively on this Mac and put it on PATH. Seatbelt needs no container, no daemon and
+# no VM: the binary runs where you run it. Re-run this after pulling new code.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-dest=$HOME/.local/libexec/conch
-bin=$dest/conch-linux-arm64
+command -v cargo >/dev/null || { echo "conch: needs Rust (https://rustup.rs)"; exit 2; }
 
-echo "building the Linux binary in docker (linux/arm64)"
-docker run --rm --platform linux/arm64 -v "$PWD":/app -w /app \
-	-v "$HOME/.conch-cargo-arm":/tmp/cargo \
-	-e CARGO_HOME=/tmp/cargo -e CARGO_TARGET_DIR=/app/target-arm64 \
-	rust:1-alpine sh -c 'cargo build --release'
-
-mkdir -p "$dest" "$HOME/.local/bin"
-cp target-arm64/release/conch "$bin"
-install -m 755 scripts/conch-macos "$HOME/.local/bin/conch"
-echo "installed $bin"
+cargo build --release
+mkdir -p "$HOME/.local/bin"
+install -m 755 target/release/conch "$HOME/.local/bin/conch"
 echo "installed $HOME/.local/bin/conch"
 case ":$PATH:" in
 *":$HOME/.local/bin:"*) ;;
 *) echo "add this to ~/.zshrc: export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
 esac
-docker image inspect "${CONCH_IMAGE:-conch-eval:latest}" >/dev/null 2>&1 ||
-	echo "note: the container image ${CONCH_IMAGE:-conch-eval:latest} is missing; see README (Running in Docker)"
