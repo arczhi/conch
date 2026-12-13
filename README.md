@@ -32,13 +32,13 @@ The SWE-bench slice is a pilot, not a leaderboard entry: 13 of 500 instances, py
 - **One entrance, not ten conveniences.** A shell is the widest door a computer has: every language, every test runner, every file and every database client already works through it. Teaching the model a new tool is teaching it something the shell already does.
 - **Tokens are the budget.** The runtime spends them like an engineer spends a review: read the repo once, say what changed, stop when the check goes green. Cheap context is not a feature, it is the difference between a usable agent and an expensive toy.
 - **Memory belongs to the repository.** What the agent learned is in the diff, the commit, the test it left behind, the note it wrote to a file - readable by the next agent, by a human, and by the CI that gates the merge. The agent is disposable; the repository is not.
-- **Safety is a policy, not a container.** Landlock plus seccomp inside the child, no root, no image, no namespace setup: starts in microseconds, runs in unprivileged CI, and says out loud what the machine refused to give it.
+- **Safety is a policy, not a container.** Landlock plus seccomp on Linux, Seatbelt on macOS, applied to the child: no root, no image, no namespace setup. It starts in microseconds, runs unprivileged in CI, and says out loud what the machine refused to give it.
 - **Fast on the machines people own.** A laptop, a $5 VM, a CI runner: the same binary, no daemon, no database, no orchestration layer in the loop.
 
 ## Quick start
 
 ```bash
-# needs Linux 5.13+ (Landlock) and Rust. No root: that is the point. See Docker below.
+# needs Rust. Linux fences with Landlock (kernel 5.13+), macOS with Seatbelt; no root either way.
 cargo build --release
 export DEEPSEEK_API_KEY=sk-...
 ./target/release/conch --task "count the lines of every .log under /work and write summary.txt"
@@ -125,6 +125,7 @@ What it costs, stated plainly: a denied path answers `EACCES` instead of `ENOENT
 
 ```
 sandbox: landlock=abi8 seccomp=on cgroup=off (rlimits only)
+sandbox: seatbelt=on cgroup=off (rlimits only)          # macOS
 ```
 
 That line is the contract: whatever the machine refuses to give, it says so instead of pretending. Compare with Docker, which is namespace + cgroup + 12 capabilities + 44 blocked syscalls + AppArmor; conch keeps the policy layer and drops the container. It is not a boundary against a hostile root process. It is a boundary against a model's shell.
@@ -158,7 +159,7 @@ Every step is appended to `trace.jsonl` (next to the work dir, unreachable from 
 
 ## Running in Docker
 
-No flags are needed to be *correct*; the flags only decide whether quota files are writable:
+Only Linux needs this, and only when you want a throwaway environment: the Mac runs natively (see above), and CI is the main user. No flags are needed to be *correct*; the flags only decide whether quota files are writable:
 
 ```bash
 # plain container: landlock + seccomp + no_new_privs are all active, cgroup quotas are not
@@ -187,8 +188,9 @@ docker run --rm -v "$PWD":/app -w /app \
 - `cargo test`: 16 unit tests — parser, truncation, prose, error-location reader, wide-char width, seccomp program shape
 - `tests/smoke.sh`: boots a mock OpenAI-compatible server and runs the whole loop, **no key needed**, sandbox on
 - `tests/edge.sh`: 31 sandbox edge cases (write denied outside work, `Seccomp: 2`, no `AF_INET`, no `chroot`, empty env, OOM, fork bomb, grandchild on timeout, 32KB truncation, concurrency, ...), all of them passing **without root**
+- `tests/macos.sh`: the same promises on the Mac — Seatbelt on, write inside the work dir, write refused outside it, no network, `~/.ssh` unreadable
 
-GitHub Actions runs three jobs: `check` (fmt/clippy/test/smoke), `sandbox` (edge, unprivileged) and `evals` (the task suite self-check). All three must be green before a merge. The `sandbox` job probes `landlock` and `cgroup` availability first and prints what it found — cases like `pids.max` only mean something on real Linux with delegatable cgroups.
+GitHub Actions runs four jobs: `check` (fmt/clippy/test/smoke on Linux), `macos` (the same gate plus `tests/macos.sh`, on a macOS runner), `sandbox` (edge, unprivileged) and `evals` (the task suite self-check). All four must be green before a merge. The `sandbox` job probes `landlock` and `cgroup` availability first and prints what it found — cases like `pids.max` only mean something on real Linux with delegatable cgroups.
 
 ## Head-to-head evals against pi
 
