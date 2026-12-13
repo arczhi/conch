@@ -74,6 +74,18 @@ conch --base-url https://your-gateway/v1 --key sk-xxx --model qwen3 --task "..."
 
 Keys come from the environment (`DEEPSEEK_API_KEY` and friends) and **never enter the sandbox**: the child starts with `env_clear()`.
 
+## Platforms
+
+| host | how conch runs | notes |
+|---|---|---|
+| Linux x86_64 / arm64 | native binary | needs Landlock (kernel 5.13+), no root |
+| macOS (Apple Silicon / Intel) | Linux binary of the same arch inside Docker | `make install-macos`; arm64 on M-series, not amd64 |
+| Windows | WSL2, or the same Docker launcher | no native build |
+
+There is no native Windows build, and that is a deliberate omission rather than a missing port. The fence is Landlock plus seccomp plus `no_new_privs`: three Linux kernel mechanisms. The Windows equivalents — AppContainer, restricted tokens, Job objects — form a different sandbox with a different policy language, and Windows has no `bash` for the loop to drive. Adding them would mean a second `sandbox.rs` and a second command layer, which is exactly the kind of surface this project refuses to carry.
+
+WSL2 is a real Linux kernel with Landlock in it, so `cargo build --release` inside WSL2 produces the same binary CI tests, with native speed and a normal path for `/work`. Docker Desktop on Windows works the same way the macOS launcher does, with the same copy-in/copy-out cost.
+
 ## Install on macOS
 
 Landlock and seccomp are Linux, so the binary is Linux and the Mac gets a launcher:
