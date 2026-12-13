@@ -11,7 +11,6 @@ mod tui;
 
 use llm::{Llm, Msg};
 use sandbox::{Limits, Output, Sandbox};
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -36,8 +35,7 @@ Work like a surgeon:
   failing lines first and truncates the rest, so slicing it yourself only hides the traceback and
   costs another turn. To keep output small, ask for less (`grep -n`, `-q`, `--stat`, one test).
 - Never run the same command twice. If the answer was not in the output, the command was wrong.
-  The runtime counts command shapes ignoring numbers, so twelve `sed -n` windows of one file end the
-  run: read 200 lines at once, or `grep -n` for the symbol you actually want.
+  Read 200 lines at once, or `grep -n` for the symbol you actually want.
 - The [tree] in the first message lists every file in the repo. Never run `ls`, `ls -R` or `find`:
   it buys nothing and costs a turn. Go straight to the file the error names.
 - Search once, and never the same token twice.
@@ -240,8 +238,8 @@ impl Agent<'_> {
             (o.exit != 0).then_some(c)
         });
         let (mut steps, mut tokens, mut done, mut quiet) = (0usize, 0u64, false, 0usize);
-        let mut shapes: HashMap<String, usize> = HashMap::new();
-        let (mut stall, mut touched) = (0usize, false);
+        let (mut stall, mut touched, mut reps) = (0usize, false, 0usize);
+        let mut last_sig = String::new();
 
         while self.max_steps == 0 || steps < self.max_steps {
             steps += 1;
@@ -338,27 +336,34 @@ impl Agent<'_> {
                             }
                         }
                     }
-                    // A doom loop is visible from outside, and only from outside: a model grading
-                    // its own loop is not a stopping condition. Two honest signals, both cheap:
-                    // the same question asked again, and a tree that stopped changing.
+                    // Two loops, two signals, both visible from outside. A step that asks the same
+                    // question and is told the same answer added nothing (DeLoop's definition of a
+                    // loop: same call, same observation); a tree that stopped changing is a run
+                    // that is busy and stale. Both count *consecutive* steps and reset on an edit,
+                    // so a productive cycle - test before, test after - never fires.
                     let edited = ran.iter().any(|(c, o)| o.exit == 0 && looks_like_edit(c));
                     touched |= edited;
                     stall = if edited { 0 } else { stall + 1 };
-                    let mut asked = 0;
-                    for b in blocks.iter().filter(|b| !looks_like_edit(b)) {
-                        let n = shapes.entry(shape(b)).or_insert(0);
-                        *n += 1;
-                        asked = asked.max(*n);
+                    let sig = format!("{}\0{obs}", blocks.join("\0"));
+                    if sig == last_sig {
+                        reps += 1;
+                    } else {
+                        reps = 1;
+                        last_sig = sig;
                     }
-                    let stuck = (asked >= REPEAT_STOP).then(|| format!("the same command {asked} times"));
-                    let idle =
-                        (touched && stall >= IDLE_STOP).then(|| format!("{stall} steps without touching the tree"));
-                    if let Some(why) = stuck.or(idle) {
+                    let why = if reps >= REPEAT_STOP {
+                        Some(format!("the same command and the same answer {reps} times"))
+                    } else if touched && stall >= IDLE_STOP {
+                        Some(format!("{stall} steps without touching the tree"))
+                    } else {
+                        None
+                    };
+                    if let Some(why) = why {
                         eprintln!("{}", tui::dim(&format!("■ stopped: {why}")));
                         break;
                     }
-                    let obs = if asked == REPEAT_NUDGE {
-                        format!("{obs}\n[same command {asked} times: ask a different question. Read 200 lines at once instead of 20, or grep -n for the symbol.]")
+                    let obs = if reps == REPEAT_NUDGE {
+                        format!("{obs}\n[the same command, the same answer {reps} times: that step added nothing. Change the question, or make the change.]")
                     } else if stall == IDLE_NUDGE {
                         format!(
                             "{obs}\n[{stall} steps without a change to the work tree: make the change, or reply DONE.]"
@@ -571,14 +576,16 @@ fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool, ne
     std::process::exit(if out.timed_out { 124 } else { 0 })
 }
 
-/// A loop is noticed twice: first as advice, then as the end. The repeat numbers sit where Gemini
-/// CLI and OpenRouter put theirs (5, then 6-12), and 12 leaves room to read a 2000-line file in
-/// 200-line chunks. Idle only counts after the run has edited something, so a review task that
-/// reads twenty files and writes nothing is never cut off.
-const REPEAT_NUDGE: usize = 5;
-const REPEAT_STOP: usize = 12;
-const IDLE_NUDGE: usize = 10;
-const IDLE_STOP: usize = 20;
+/// Two brakes, both counting *consecutive* steps, so a productive cycle resets them and never fires.
+/// A repeat is DeLoop's signature (arXiv 2610.19376): the same call answered with the same
+/// observation is a step that adds no information. The idle counter only starts after the first
+/// edit, so a review task that reads forty files and writes none is never cut off. What was wrong
+/// before was *cumulative* counting: `cargo test` before and after every edit is the same command
+/// for the whole run, and a run that is doing exactly the right thing got stopped.
+const REPEAT_NUDGE: usize = 3;
+const REPEAT_STOP: usize = 8;
+const IDLE_NUDGE: usize = 12;
+const IDLE_STOP: usize = 30;
 
 /// Room per observation, in characters. Reading a 400-line file in three turns instead of one is a
 /// worse trade than paying for the extra 6k characters: a turn costs a round trip, a token does not.
@@ -724,27 +731,6 @@ fn looks_like_edit(cmd: &str) -> bool {
         .any(|m| cmd.contains(m))
 }
 
-/// The shape of a command, digits blanked: `sed -n '760,780p' a.go` and `sed -n '660,680p' a.go`
-/// are the same shape, because they ask the same question. Gemini CLI and OpenHands both key their
-/// loop detection on the call fingerprint; this is the leanest version of that idea.
-fn shape(cmd: &str) -> String {
-    // Only digits inside quotes are blanked: that is where a line range lives (`sed -n '760,780p'`),
-    // while `part1.txt` and `part2.txt` stay different files.
-    let (mut out, mut quote) = (String::new(), None);
-    for c in cmd.chars() {
-        if quote == Some(c) {
-            quote = None;
-        } else if quote.is_none() && (c == '\'' || c == '"') {
-            quote = Some(c);
-        } else if quote.is_some() && c.is_ascii_digit() {
-            out.push('#');
-            continue;
-        }
-        out.push(c);
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// Keep the head and the tail, drop the middle: context comes first, the failure usually last.
 fn truncate(s: &str, n: usize) -> String {
     let total = s.chars().count();
@@ -817,14 +803,6 @@ mod tests {
     fn prose_without_action_is_none() {
         assert_eq!(action("I think we should read the file first."), None);
         assert_eq!(action("```bash\n```"), None, "an empty block is not an action");
-    }
-
-    #[test]
-    fn shape_merges_windows_of_one_file_and_keeps_files_apart() {
-        assert_eq!(shape("sed -n '760,780p' a.go"), shape("sed -n '660,680p' a.go"));
-        assert_ne!(shape("sed -n '1,20p' a.go"), shape("sed -n '1,20p' b.go"));
-        assert_ne!(shape("grep -n foo a.go"), shape("grep -n bar a.go"));
-        assert_ne!(shape("cat part1.txt"), shape("cat part2.txt"));
     }
 
     #[test]

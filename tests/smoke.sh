@@ -3,12 +3,14 @@
 set -euo pipefail
 
 BIN=${BIN:-./target/release/conch}
-PORT=${PORT:-18080}
+# A fixed port makes the suite fail whenever an earlier server is still holding it, and worse, pass
+# against a server this script does not own.
+PORT=${PORT:-$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')}
 WORK=$(mktemp -d)
 
-python3 tests/mock_server.py "$PORT" &
+python3 tests/mock_server.py "$PORT" >/dev/null 2>&1 &
 MOCK=$!
-trap 'kill $MOCK 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'kill $MOCK 2>/dev/null || true; rm -rf "$WORK"' EXIT
 sleep 1
 
 SUM=$(mktemp)
