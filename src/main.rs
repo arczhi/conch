@@ -243,7 +243,10 @@ impl Agent<'_> {
 
         while self.max_steps == 0 || steps < self.max_steps {
             steps += 1;
-            let (reply, t) = match self.llm.complete(self.system, &self.msgs) {
+            let wait = self.echo.then(|| tui::wait("thinking"));
+            let reply = self.llm.complete(self.system, &self.msgs);
+            drop(wait);
+            let (reply, t) = match reply {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("model call failed: {e}");
@@ -272,6 +275,10 @@ impl Agent<'_> {
                     let mut ran: Vec<(String, Output)> = Vec::new();
                     for (i, block) in blocks.iter().enumerate() {
                         let last = i + 1 == blocks.len();
+                        if self.echo {
+                            let head = cell(block.lines().next().unwrap_or(""), 100);
+                            tui::say(&format!("{} {}", tui::cyan("$"), tui::bold(&head)));
+                        }
                         let out = exec(self.sandbox.as_ref(), self.work, block, self.limits, last);
                         eprintln!(
                             "{}",
@@ -285,8 +292,6 @@ impl Agent<'_> {
                             ))
                         );
                         if self.echo {
-                            let head = cell(block.lines().next().unwrap_or(""), 100);
-                            tui::say(&format!("{} {}", tui::cyan("$"), tui::bold(&head)));
                             let body = format!("{}{}", out.stdout, out.stderr);
                             if !body.trim().is_empty() {
                                 tui::say(&gutter(truncate(&body, 1500).trim_end()));

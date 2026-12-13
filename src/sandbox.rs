@@ -21,6 +21,7 @@
 use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
+use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -133,8 +134,11 @@ impl Sandbox {
         let pgid = child.id() as i32; // the child setsid()s, so it leads its own group
         let mut out = child.stdout.take().unwrap();
         let mut err = child.stderr.take().unwrap();
-        let h_out = thread::spawn(move || drain(&mut out));
-        let h_err = thread::spawn(move || drain(&mut err));
+        // A dangling background process inherits these pipes and never closes them, so EOF is not a
+        // promise: read until EOF or a deadline just past the one the child itself runs under.
+        let until = Instant::now() + lim.timeout + Duration::from_secs(2);
+        let h_out = thread::spawn(move || drain(&mut out, until));
+        let h_err = thread::spawn(move || drain(&mut err, until));
 
         let deadline = Instant::now() + lim.timeout;
         let mut timed_out = false;
@@ -156,6 +160,9 @@ impl Sandbox {
             thread::sleep(Duration::from_millis(20));
         };
 
+        // The shell is done, so nothing it left running may outlive the block: a straggler keeps the
+        // pipes open and a block whose command already finished looks frozen for minutes.
+        unsafe { libc::kill(-pgid, libc::SIGKILL) };
         let (stdout, stderr) = (h_out.join().unwrap_or_default(), h_err.join().unwrap_or_default());
         if let Some(cg) = &cg {
             reap(cg);
@@ -474,16 +481,21 @@ unsafe fn self_into_cgroup(path: &CString) {
 }
 
 /// Stop accumulating at OUTPUT_CAP but keep draining the pipe, or the child blocks on write.
-fn drain(r: &mut impl Read) -> String {
+fn drain(r: &mut (impl Read + AsRawFd), until: Instant) -> String {
+    let fd = r.as_raw_fd();
+    unsafe { libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK) };
     let mut buf = [0u8; 4096];
     let mut kept = Vec::with_capacity(OUTPUT_CAP);
     loop {
-        match r.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                let room = OUTPUT_CAP.saturating_sub(kept.len());
-                kept.extend_from_slice(&buf[..n.min(room)]);
-            }
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        let empty = n == 0 || io::Error::last_os_error().kind() != io::ErrorKind::WouldBlock;
+        if n > 0 {
+            let room = OUTPUT_CAP.saturating_sub(kept.len());
+            kept.extend_from_slice(&buf[..(n as usize).min(room)]);
+        } else if empty || Instant::now() >= until {
+            break;
+        } else {
+            thread::sleep(Duration::from_millis(5));
         }
     }
     String::from_utf8_lossy(&kept).into_owned()

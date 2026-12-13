@@ -59,7 +59,7 @@ gets an empty scratch dir rather than your home directory to write into. An empt
 `note: the work dir is empty: <path>` before the first turn, because that is the one situation
 where the model goes looking around the disk instead of working.
 
-The prompt runs the same `drive()` as `--task`, on the same conversation, so a follow-up ("now add a case for the empty basket") still knows what the last one did. It prints each command it runs (`$ ...`) and the tail of its output behind a `│` bar; `--task` mode stays quiet, prints one JSON line, and logs the plan to stderr for scripts.
+The prompt runs the same `drive()` as `--task`, on the same conversation, so a follow-up ("now add a case for the empty basket") still knows what the last one did. It prints each command when it starts (`$ ...`), the tail of its output behind a `│` bar when it ends, and a single `thinking 3.4s` line on the current line while it waits for the model — the round trip is the longest silence in the program, so it says so instead of looking dead. A block ends when its shell does: anything it left running in the background is killed with it, because a straggler holds the pipes open and would make a finished command look frozen. `--task` mode stays quiet, prints one JSON line, and logs the plan to stderr for scripts.
 
 The input line edits like a shell: arrows, Home/End, Ctrl-A/E/U/K/W, Ctrl-C to drop the line, Ctrl-D or `/exit` to leave, and up/down through what you typed before. Colour and editing switch themselves off when stdin or stdout is not a terminal, so pipes, CI logs and the smoke test see plain text.
 

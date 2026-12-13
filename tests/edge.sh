@@ -87,7 +87,14 @@ r=$(run 'if then fi'); has "syntax error returns non-zero" '^exit=[1-9]' "$r"
 r=$(run 'echo "a;b"'); has "quoted text is not re-parsed" '^a;b$' "$(stdout_of "$r")"
 r=$(run 'printf "café — ok"'); has "UTF-8 survives" 'café — ok' "$(stdout_of "$r")"
 
-echo "[6] Concurrency"
+echo "[6] No EOF from a straggler"
+# The shell exits, its background child keeps the pipe open: the block must end anyway.
+t0=$(date +%s)
+r=$(timeout 30 "$BIN" --work "$WORK" --probe 'sleep 30 >/dev/null 2>&1 & echo started' 2>&1 || true)
+dt=$(( $(date +%s) - t0 ))
+if [ "$dt" -le 8 ] && printf '%s' "$r" | grep -q started; then ok "a dangling background process does not hang the block (${dt}s)"; else bad "a dangling background process does not hang the block" "${dt}s"; fi
+
+echo "[7] Concurrency"
 pids=()
 for i in 1 2 3 4; do (run "echo job$i" >"/tmp/p$i.out") & pids+=($!); done
 wait "${pids[@]}"

@@ -4,7 +4,8 @@
 
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 static TTY: AtomicBool = AtomicBool::new(false);
 static COLOR: AtomicBool = AtomicBool::new(false);
@@ -34,6 +35,39 @@ pub fn say(s: &str) {
 fn out(s: &str) {
     let _ = io::stdout().write_all(s.as_bytes());
     let _ = io::stdout().flush();
+}
+
+/// A live line for the longest silence in the program: the wait for the model. It redraws on the
+/// current line and erases itself when dropped, so the reply starts where it left off. A pipe gets
+/// nothing, because a log has no cursor to move.
+pub struct Wait(Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)>);
+
+pub fn wait(label: &'static str) -> Wait {
+    if !TTY.load(Ordering::Relaxed) {
+        return Wait(None);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    let paint = format!("{} ", dim(label));
+    let h = std::thread::spawn(move || {
+        let mut tenths = 0u32;
+        while !flag.load(Ordering::Relaxed) {
+            out(&format!("\r\x1b[K{paint}{}.{}s", tenths / 10, tenths % 10));
+            std::thread::sleep(Duration::from_millis(100));
+            tenths += 1;
+        }
+    });
+    Wait(Some((stop, h)))
+}
+
+impl Drop for Wait {
+    fn drop(&mut self) {
+        if let Some((stop, h)) = self.0.take() {
+            stop.store(true, Ordering::Relaxed);
+            let _ = h.join();
+            out("\r\x1b[K");
+        }
+    }
 }
 
 pub fn tty() -> bool {
