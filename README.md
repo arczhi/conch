@@ -16,6 +16,14 @@ conch (the shell) has no memory system, no context compaction, and no tool schem
 
 Licensed under Apache 2.0.
 
+## Results at a glance
+
+- **SWE-bench Verified, 13-instance slice: 12/13 resolved.** Real issues in real repositories (pytest, flask, seaborn, pylint, astropy), official per-instance images, `deepseek-flash`, no step cap. Median **13 steps, 85k tokens, 40 seconds** per instance, on a laptop running amd64 images under emulation.
+- **Same model, same tasks, head to head with pi: 141 steps to 192, 238s to 343s, 0.95M tokens to 3.81M** - 48/48 tasks fixed on both sides, medians of three rounds with no step cap.
+- **The fixed cost of a step is the point.** ~590 tokens of system prompt and no tool schemas, against ~1.4k for mini-SWE-agent-class harnesses and double-digit thousands for the big product CLIs.
+
+The SWE-bench slice is a pilot, not a leaderboard entry: 13 of 500 instances, pytest-shaped repos only, every step under Rosetta. Numbers, method and caveats are in `evals/swebench/REPORT.md`; the 16-task multi-language suite and its rounds are in `evals/REPORT.md`.
+
 ## Design philosophy
 
 *As LLMs keep getting stronger, what we need is an extremely light, token-frugal and safe agent that lets memory stay where it naturally belongs - in the code repository, in files, in databases and in the rest of the infrastructure. The agent is a tool an LLM uses to reach a computer, not an aircraft carrier stacked with features. A frontier model needs one thing from us: a door into your machine.*
