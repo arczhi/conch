@@ -24,6 +24,8 @@ jobs:
       - run: cargo build --release
       - name: smoke (mock provider, no key)
         run: ./tests/smoke.sh
+      - name: loop guard (both directions)
+        run: ./tests/loop.sh
 
   macos:
     name: seatbelt + smoke (macOS)

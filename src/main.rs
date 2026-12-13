@@ -13,7 +13,6 @@ use llm::{Llm, Msg};
 use sandbox::{Limits, Output, Sandbox};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,6 +36,8 @@ Work like a surgeon:
   failing lines first and truncates the rest, so slicing it yourself only hides the traceback and
   costs another turn. To keep output small, ask for less (`grep -n`, `-q`, `--stat`, one test).
 - Never run the same command twice. If the answer was not in the output, the command was wrong.
+  The runtime counts command shapes ignoring numbers, so twelve `sed -n` windows of one file end the
+  run: read 200 lines at once, or `grep -n` for the symbol you actually want.
 - The [tree] in the first message lists every file in the repo. Never run `ls`, `ls -R` or `find`:
   it buys nothing and costs a turn. Go straight to the file the error names.
 - Search once, and never the same token twice.
@@ -239,7 +240,8 @@ impl Agent<'_> {
             (o.exit != 0).then_some(c)
         });
         let (mut steps, mut tokens, mut done, mut quiet) = (0usize, 0u64, false, 0usize);
-        let mut seen: HashMap<u64, usize> = HashMap::new();
+        let mut shapes: HashMap<String, usize> = HashMap::new();
+        let (mut stall, mut touched) = (0usize, false);
 
         while self.max_steps == 0 || steps < self.max_steps {
             steps += 1;
@@ -336,14 +338,33 @@ impl Agent<'_> {
                             }
                         }
                     }
-                    // The same observation twice means the last command taught nothing: say so in
-                    // eight words instead of paying for the same six thousand characters again.
-                    let h = hash(&obs);
-                    let obs = match seen.insert(h, steps) {
-                        Some(prev) => {
-                            format!("(step {steps} is byte-identical to step {prev}: nothing new. Change the command.)")
-                        }
-                        None => obs,
+                    // A doom loop is visible from outside, and only from outside: a model grading
+                    // its own loop is not a stopping condition. Two honest signals, both cheap:
+                    // the same question asked again, and a tree that stopped changing.
+                    let edited = ran.iter().any(|(c, o)| o.exit == 0 && looks_like_edit(c));
+                    touched |= edited;
+                    stall = if edited { 0 } else { stall + 1 };
+                    let mut asked = 0;
+                    for b in blocks.iter().filter(|b| !looks_like_edit(b)) {
+                        let n = shapes.entry(shape(b)).or_insert(0);
+                        *n += 1;
+                        asked = asked.max(*n);
+                    }
+                    let stuck = (asked >= REPEAT_STOP).then(|| format!("the same command {asked} times"));
+                    let idle =
+                        (touched && stall >= IDLE_STOP).then(|| format!("{stall} steps without touching the tree"));
+                    if let Some(why) = stuck.or(idle) {
+                        eprintln!("{}", tui::dim(&format!("■ stopped: {why}")));
+                        break;
+                    }
+                    let obs = if asked == REPEAT_NUDGE {
+                        format!("{obs}\n[same command {asked} times: ask a different question. Read 200 lines at once instead of 20, or grep -n for the symbol.]")
+                    } else if stall == IDLE_NUDGE {
+                        format!(
+                            "{obs}\n[{stall} steps without a change to the work tree: make the change, or reply DONE.]"
+                        )
+                    } else {
+                        obs
                     };
                     let cap = self.max_steps;
                     let head = if cap == 0 { format!("step {steps}") } else { format!("step {steps}/{cap}") };
@@ -550,6 +571,15 @@ fn probe(work: &Path, cmd: &str, mem_mb: u64, timeout: u64, no_sandbox: bool, ne
     std::process::exit(if out.timed_out { 124 } else { 0 })
 }
 
+/// A loop is noticed twice: first as advice, then as the end. The repeat numbers sit where Gemini
+/// CLI and OpenRouter put theirs (5, then 6-12), and 12 leaves room to read a 2000-line file in
+/// 200-line chunks. Idle only counts after the run has edited something, so a review task that
+/// reads twenty files and writes nothing is never cut off.
+const REPEAT_NUDGE: usize = 5;
+const REPEAT_STOP: usize = 12;
+const IDLE_NUDGE: usize = 10;
+const IDLE_STOP: usize = 20;
+
 /// Room per observation, in characters. Reading a 400-line file in three turns instead of one is a
 /// worse trade than paying for the extra 6k characters: a turn costs a round trip, a token does not.
 const OBS_CHARS: usize = 12000;
@@ -689,13 +719,30 @@ fn at_line(tok: &str) -> Option<(String, usize)> {
 
 /// Does this command intend to write a file? Used only to call out a write that did nothing.
 fn looks_like_edit(cmd: &str) -> bool {
-    ["sed -i", "tee ", ">>", " > ", "cat >", "patch ", "mv ", "cp ", "rm ", "mkdir "].iter().any(|m| cmd.contains(m))
+    ["sed -i", "tee ", ">>", " > ", "cat >", "patch ", "apply_patch", "truncate ", "mv ", "cp ", "rm ", "mkdir "]
+        .iter()
+        .any(|m| cmd.contains(m))
 }
 
-fn hash(s: &str) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    s.hash(&mut h);
-    h.finish()
+/// The shape of a command, digits blanked: `sed -n '760,780p' a.go` and `sed -n '660,680p' a.go`
+/// are the same shape, because they ask the same question. Gemini CLI and OpenHands both key their
+/// loop detection on the call fingerprint; this is the leanest version of that idea.
+fn shape(cmd: &str) -> String {
+    // Only digits inside quotes are blanked: that is where a line range lives (`sed -n '760,780p'`),
+    // while `part1.txt` and `part2.txt` stay different files.
+    let (mut out, mut quote) = (String::new(), None);
+    for c in cmd.chars() {
+        if quote == Some(c) {
+            quote = None;
+        } else if quote.is_none() && (c == '\'' || c == '"') {
+            quote = Some(c);
+        } else if quote.is_some() && c.is_ascii_digit() {
+            out.push('#');
+            continue;
+        }
+        out.push(c);
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Keep the head and the tail, drop the middle: context comes first, the failure usually last.
@@ -770,6 +817,14 @@ mod tests {
     fn prose_without_action_is_none() {
         assert_eq!(action("I think we should read the file first."), None);
         assert_eq!(action("```bash\n```"), None, "an empty block is not an action");
+    }
+
+    #[test]
+    fn shape_merges_windows_of_one_file_and_keeps_files_apart() {
+        assert_eq!(shape("sed -n '760,780p' a.go"), shape("sed -n '660,680p' a.go"));
+        assert_ne!(shape("sed -n '1,20p' a.go"), shape("sed -n '1,20p' b.go"));
+        assert_ne!(shape("grep -n foo a.go"), shape("grep -n bar a.go"));
+        assert_ne!(shape("cat part1.txt"), shape("cat part2.txt"));
     }
 
     #[test]
